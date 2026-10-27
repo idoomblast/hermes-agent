@@ -23,7 +23,7 @@ method = _registry.method
 
 _SUBAGENT_SNAPSHOT_FIELDS = (
     "subagent_id", "parent_id", "depth", "goal", "delegation_id", "model",
-    "started_at", "status", "tool_count", "last_tool", "accepting_steer",
+    "started_at", "status", "tool_count", "last_tool", "tools", "accepting_steer",
 )
 _SUBAGENT_TAIL_BYTES = 16384
 
@@ -71,8 +71,7 @@ def _(rid, params):
         return _err(rid, 4001, "session not found or not owned by this transport")
     live = _visible_subagent_records(session_id, transport, owner)
     return _ok(rid, {
-        "subagents": [{**{key: r.get(key) for key in _SUBAGENT_SNAPSHOT_FIELDS},
-                       "child_session_id": _child_session_id(r)} for r in live],
+        "subagents": [_snapshot_row(r) for r in live],
         "delegations": _failed_delegations(session_id, owner),
     })
 
@@ -188,6 +187,14 @@ def _(rid, params):
     for row in counts.values():
         row["tasks"].sort(key=lambda t: (t["started_at"], t["subagent_id"]))
     return _ok(rid, {"sessions": [{"session_id": sid, **c} for sid, c in counts.items()]})
+
+
+def _snapshot_row(record):
+    """Project one live record onto the wire; `tools` is always a list."""
+    row = {key: record.get(key) for key in _SUBAGENT_SNAPSHOT_FIELDS}
+    row["tools"] = list(record.get("tools") or [])
+    row["child_session_id"] = _child_session_id(record)
+    return row
 
 
 def _failed_delegations(session_id, owner):

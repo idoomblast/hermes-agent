@@ -712,6 +712,7 @@ class SubagentSnapshot(Result):
     status: SubagentStatus | None = None
     tool_count: int | None = None
     last_tool: str | None = None
+    tools: list[str] = Field(default_factory=list)
     accepting_steer: bool | None = None
     #: The child's own stored session (``session.transcript`` reads it by ``subagent_id``); None until it has one.
     child_session_id: str | None = None

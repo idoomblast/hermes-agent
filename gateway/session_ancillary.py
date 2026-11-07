@@ -752,8 +752,13 @@ def subagent_row(record):
     """One ``subagent.list`` row; ``child_session_id`` is the child's own stored session, the one
     ``session.transcript`` reads for its ``subagent_id``."""
     child = getattr(record.get('agent'), 'session_id', None)
-    return {**{key: record.get(key) for key in _SUBAGENT_FIELDS},
-            'child_session_id': child if isinstance(child, str) and child else None}
+    row = {key: record.get(key) for key in _SUBAGENT_FIELDS}
+    # The wire contract declares ``tools`` as a non-null list, and the dispatcher validates
+    # every successful result against it: a child registers before its first tool call, so the
+    # registry has no key yet. The legacy projection normalised that to an empty list too.
+    row['tools'] = list(row['tools'] or [])
+    row['child_session_id'] = child if isinstance(child, str) and child else None
+    return row
 
 
 def _subagent_tail_path(records, subagent_id):

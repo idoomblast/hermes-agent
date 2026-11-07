@@ -39,7 +39,6 @@ class TestCoerceMode:
 
 
 
-# ─── _explicit_aux_vision_override ───────────────────────────────────────────
 
 
 
@@ -60,13 +59,18 @@ class TestDecideImageInputMode:
         with patch("agent.image_routing._lookup_supports_vision", return_value=None):
             assert decide_image_input_mode("openrouter", "brand-new-slug", {}) == "text"
 
-    def test_auto_explicit_aux_backend_is_the_defacto_route(self):
-        """Maintainer decision (2026-08-28, reverses #29135): a user who
-        NAMED a dedicated vision backend wants it used — even when the
-        main model has native vision. Config that only takes effect when
-        the main model gets worse is a trap, not a setting."""
+    def test_auto_explicit_aux_backend_does_not_override_native_vision(self):
+        """Fork policy: an explicit ``auxiliary.vision`` backend is the fallback for
+        models without native vision, not an override. A vision-capable main model
+        keeps native pixels; ``image_input_mode: text`` is the force-describer knob."""
         cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash"}}}
         with patch("agent.image_routing._lookup_supports_vision", return_value=True):
+            assert decide_image_input_mode("anthropic", "claude-sonnet-4", cfg) == "native"
+
+    def test_auto_explicit_aux_backend_is_fallback_for_text_only_main(self):
+        """Text-only main models still use the configured describer in auto mode."""
+        cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash"}}}
+        with patch("agent.image_routing._lookup_supports_vision", return_value=False):
             assert decide_image_input_mode("anthropic", "claude-sonnet-4", cfg) == "text"
 
     def test_auto_unset_aux_backend_native_remains_default(self):
@@ -805,10 +809,12 @@ class TestClaudeOpusImageRoutingVariants:
                 alias, "anthropic/claude-opus-4.8", {"model": {"base_url": "https://elsewhere.example.test/v1"}}
             ) == "text"
 
-    def test_explicit_auxiliary_vision_still_forces_text_for_opus(self):
+    def test_explicit_auxiliary_vision_does_not_override_opus(self):
+        # Fork policy: an explicit auxiliary.vision backend is only the describer
+        # fallback for models without native vision.
         cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash"}}}
         with patch("agent.models_dev.fetch_models_dev", return_value={}):
-            assert decide_image_input_mode("anthropic", "claude-opus-4-8", cfg) == "text"
+            assert decide_image_input_mode("anthropic", "claude-opus-4-8", cfg) == "native"
 
     def test_explicit_supports_vision_false_still_forces_text_for_opus(self):
         cfg = {"model": {"supports_vision": False}}

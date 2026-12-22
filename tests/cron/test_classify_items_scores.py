@@ -39,8 +39,12 @@ def test_bad_scores_do_not_abort_valid_siblings():
 
 
 def test_non_finite_float_and_overflowing_string_rejected():
-    content = '[{"index": 0, "score": 1e309}, {"index": 1, "score": 7.9}, {"index": 2, "score": "999999999999999999999"}]'
-    scores = script._parse_scores(content, 3)
+    content = (
+        '[{"index": 0, "score": 1e309}, {"index": 1, "score": 7.9}, '
+        '{"index": 2, "score": "999999999999999999999"}, '
+        '{"index": 3, "score": 10.9}, {"index": 4, "score": -0.5}]'
+    )
+    scores = script._parse_scores(content, 5)
 
     assert set(scores) == {1}
     assert scores[1]["score"] == 7

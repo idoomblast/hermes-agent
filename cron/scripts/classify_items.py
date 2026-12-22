@@ -81,7 +81,7 @@ def _coerce_score(score: Any) -> Optional[int]:
     if isinstance(score, int):
         value = score
     elif isinstance(score, float):
-        if not math.isfinite(score):
+        if not math.isfinite(score) or not 0 <= score <= 10:
             return None
         value = int(score)
     elif isinstance(score, str):

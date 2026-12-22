@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -68,6 +69,34 @@ def _build_prompt(items: list[dict[str, Any]], criteria: str) -> str:
     return "\n".join(lines)
 
 
+def _coerce_score(score: Any) -> Optional[int]:
+    """Normalise a model score to the advertised 0–10 integer domain, or None.
+
+    Non-finite floats (JSON ``1e309`` decodes to ``inf``), out-of-range values,
+    booleans and unparseable strings are rejected per-item so one bad row never
+    aborts the whole batch in ``int()``.
+    """
+    if isinstance(score, bool):
+        return None
+    if isinstance(score, int):
+        value = score
+    elif isinstance(score, float):
+        if not math.isfinite(score):
+            return None
+        value = int(score)
+    elif isinstance(score, str):
+        text = score.strip()
+        if not text or not text.lstrip("-").isdigit():
+            return None
+        try:
+            value = int(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    return value if 0 <= value <= 10 else None
+
+
 def _parse_scores(content: str, n_items: int) -> dict[int, dict[str, Any]]:
     text = (content or "").strip()
     # Tolerate accidental markdown fences.
@@ -101,14 +130,11 @@ def _parse_scores(content: str, n_items: int) -> dict[int, dict[str, Any]]:
             idx = pos
         if not 0 <= idx < n_items or idx in out:
             continue
-        score = obj.get("score")
-        if isinstance(score, bool):
+        coerced = _coerce_score(obj.get("score"))
+        if coerced is None:
             continue
-        if isinstance(score, (int, float)):
-            obj = {**obj, "score": int(score)}
-        elif isinstance(score, str) and score.strip().lstrip("-").isdigit():
-            obj = {**obj, "score": int(score.strip())}
         row: dict[str, Any] = {str(k): v for k, v in obj.items()}
+        row["score"] = coerced
         row["index"] = idx
         out[idx] = row
     return out

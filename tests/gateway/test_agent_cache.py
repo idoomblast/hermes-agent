@@ -271,7 +271,7 @@ class TestExtractCacheBustingConfig:
         }
         out_a = _Runner._extract_cache_busting_config(base_cfg)
         assert out_a["custom_providers.context_lengths"] == (
-            ("https://p.example/v1", "model-a", "200000"),
+            ("https://p.example/v1", "", (("model-a", "200000"),)),
         )
 
         edited = {
@@ -310,6 +310,59 @@ class TestExtractCacheBustingConfig:
             _Runner._extract_cache_busting_config(two)["custom_providers.context_lengths"]
             != _Runner._extract_cache_busting_config(swapped)["custom_providers.context_lengths"]
         )
+
+    def test_providers_mapping_context_pins_bust_cache(self):
+        """The v12+ ``providers:`` mapping is the documented provider shape; its
+        per-model and entry-level context_length pins are resolved at construction
+        and must bust the cache exactly like legacy ``custom_providers`` pins."""
+        from gateway.run_agent_cache import GatewayAgentCacheMixin
+
+        class _Runner(GatewayAgentCacheMixin):
+            _CACHE_BUSTING_CONFIG_KEYS = (("model", "context_length"),)
+
+        def providers_cfg(pin):
+            return {
+                "providers": {
+                    "model-proxy": {
+                        "api": "https://gateway.example.com/v1",
+                        "models": {"fable": {"context_length": pin}},
+                    }
+                }
+            }
+
+        sig_512 = _Runner._extract_cache_busting_config(providers_cfg(512_000))
+        sig_256 = _Runner._extract_cache_busting_config(providers_cfg(262_144))
+        assert sig_512["custom_providers.context_lengths"] == (
+            ("https://gateway.example.com/v1", "", (("fable", "512000"),)),
+        )
+        assert sig_512["custom_providers.context_lengths"] != sig_256["custom_providers.context_lengths"]
+
+        removed = _Runner._extract_cache_busting_config(
+            {"providers": {"model-proxy": {"api": "https://gateway.example.com/v1"}}}
+        )
+        assert "custom_providers.context_lengths" not in removed
+
+    def test_entry_level_context_pin_busts_cache(self):
+        """A provider-level ``context_length`` (no per-model override) is a
+        documented fallback pin: editing or removing it must rebuild too."""
+        from gateway.run_agent_cache import GatewayAgentCacheMixin
+
+        class _Runner(GatewayAgentCacheMixin):
+            _CACHE_BUSTING_CONFIG_KEYS = (("model", "context_length"),)
+
+        def cfg(entry_pin):
+            entry = {"base_url": "https://legacy.example.com/v1"}
+            if entry_pin is not None:
+                entry["context_length"] = entry_pin
+            return {"custom_providers": [{"name": "Legacy", **entry}]}
+
+        sig_100 = _Runner._extract_cache_busting_config(cfg(100_000))
+        sig_50 = _Runner._extract_cache_busting_config(cfg(50_000))
+        assert sig_100["custom_providers.context_lengths"] == (
+            ("https://legacy.example.com/v1", "100000", ()),
+        )
+        assert sig_100["custom_providers.context_lengths"] != sig_50["custom_providers.context_lengths"]
+        assert "custom_providers.context_lengths" not in _Runner._extract_cache_busting_config(cfg(None))
 
     # -- Provider-declared identity (MemoryProvider.identity_signature) ------
 

@@ -44,6 +44,44 @@ def _tuple_agent(entry: Any) -> Any:
     return entry[0] if isinstance(entry, tuple) and entry else None
 
 
+def _custom_provider_context_pins(cfg: dict) -> tuple:
+    """Context-length pin signature over the SAME normalized provider view the runtime
+    resolver reads: legacy ``custom_providers`` list entries followed by v12+ ``providers``
+    mapping entries, deduplicated the way ``get_compatible_custom_providers`` does it.
+    Raw-section scanning missed ``providers:`` entries and entry-level pins, so editing
+    those left a session on a stale compression ceiling.
+
+    Each entry contributes ``(normalized_base_url, entry_pin, ((model, pin), ...))`` in
+    resolver order (config order is the precedence: first route/model match wins).
+    """
+    cp_raw = cfg.get("custom_providers")
+    pv_raw = cfg.get("providers")
+    if not (isinstance(cp_raw, list) and cp_raw) and not (isinstance(pv_raw, dict) and pv_raw):
+        return ()
+    from hermes_cli.config_providers import get_compatible_custom_providers
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    try:
+        entries = get_compatible_custom_providers(cfg)
+    except Exception:
+        entries = cp_raw if isinstance(cp_raw, list) else []
+    pins = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        base_url = normalize_route_base_url(entry.get("base_url"))
+        entry_pin = entry.get("context_length")
+        models = entry.get("models")
+        model_pins = []
+        if isinstance(models, dict):
+            for model_id, model_cfg in models.items():
+                if isinstance(model_cfg, dict) and "context_length" in model_cfg:
+                    model_pins.append((str(model_id), str(model_cfg.get("context_length"))))
+        if model_pins or entry_pin is not None:
+            pins.append((base_url, "" if entry_pin is None else str(entry_pin), tuple(model_pins)))
+    return tuple(pins)
+
+
 class GatewayAgentCacheMixin:
     """Agent cache, session model overrides, turn leases, run generations and conversation-scope reset for GatewayRunner."""
 
@@ -71,33 +109,15 @@ class GatewayAgentCacheMixin:
             out["tools.registry_generation"] = None
         for key, value in cls._memory_provider_identity_signature(cfg_get(cfg, "memory", "provider")).items():
             out[f"memory.{key}"] = value
-        # Per-model custom_providers context_length pins are baked into the
-        # cached agent's compressor at construction (same standing as
-        # model.context_length), so editing one must rebuild the cached agent.
-        # The section is a LIST (not a dict of sections), so it can't ride the
-        # _CACHE_BUSTING_CONFIG_KEYS tuple loop; collapse it to a stable
-        # (base_url, model, context_length) tuple signature instead.
-        cp_raw = cfg.get("custom_providers")
-        if isinstance(cp_raw, list) and cp_raw:
-            cp_triples = []
-            for cp_entry in cp_raw:
-                if not isinstance(cp_entry, dict):
-                    continue
-                cp_models = cp_entry.get("models")
-                if not isinstance(cp_models, dict):
-                    continue
-                for cp_model, cp_model_cfg in cp_models.items():
-                    if isinstance(cp_model_cfg, dict) and "context_length" in cp_model_cfg:
-                        cp_triples.append(
-                            (
-                                str(cp_entry.get("base_url") or ""),
-                                str(cp_model),
-                                str(cp_model_cfg.get("context_length")),
-                            )
-                        )
-            # Config ORDER is the resolver's precedence (first route/model match wins);
-            # sorting would hide a reorder that changes the cold-start winner.
-            out["custom_providers.context_lengths"] = tuple(cp_triples)
+        # Context-length pins are baked into the cached agent's compressor at
+        # construction (same standing as model.context_length), so editing ANY
+        # pin the resolver honours must rebuild the cached agent: legacy
+        # ``custom_providers`` entries, v12+ ``providers`` entries, per-model
+        # and entry-level pins alike. Neither section rides the section/key
+        # tuple loop (one is a list, one is a mapping keyed by provider id).
+        pins = _custom_provider_context_pins(cfg)
+        if pins:
+            out["custom_providers.context_lengths"] = pins
         return out
 
     # Kept for the process lifetime: loading a provider imports its plugin module, and this runs on every inbound message.

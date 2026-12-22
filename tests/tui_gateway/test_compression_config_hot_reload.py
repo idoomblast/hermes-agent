@@ -439,7 +439,7 @@ def test_signature_tracks_custom_provider_context_pins():
     sig_b = _tui_compression_config_signature(cfg(262_144))
 
     assert dict(sig_a)["custom_providers.context_lengths"] == (
-        ("https://omni.idoom.me/v1", "glm-5.3", "512000"),
+        ("https://omni.idoom.me/v1", "", (("glm-5.3", "512000"),)),
     )
     assert sig_a != sig_b
 
@@ -503,3 +503,75 @@ def test_removed_custom_provider_pin_reinfers_context(monkeypatch):
     assert compressor._config_context_length is None
     assert session["agent"]._config_context_length is None
     assert compressor.context_length == 1_000_000
+
+
+def _providers_cfg(pin):
+    entry = {
+        "api": "https://gateway.example.com/v1",
+        "models": {"fable": {"context_length": pin}} if pin is not None else {},
+    }
+    return {"providers": {"model-proxy": entry}, "compression": {}}
+
+
+def test_live_sync_applies_changed_providers_mapping_pin(monkeypatch):
+    """The v12+ ``providers:`` mapping is resolved at construction; editing its
+    per-model pin must reach the live compressor on the next turn."""
+    from types import SimpleNamespace
+
+    compressor = ContextCompressor(model="fable", config_context_length=512_000, quiet_mode=True)
+    compressor._config_context_length = 512_000
+    agent = SimpleNamespace(
+        model="fable",
+        provider="custom:model-proxy",
+        base_url="https://gateway.example.com/v1",
+        context_compressor=compressor,
+        compression_enabled=True,
+        compression_idle_compact_after_seconds=0,
+        codex_responses_native_compaction=False,
+        codex_responses_compact_threshold=200_000,
+        _config_context_length=512_000,
+    )
+    session = {"agent": agent, "session_key": "session-providers-pin"}
+    assert compressor.context_length == 512_000
+
+    _sync_with_cfg(monkeypatch, session, _providers_cfg(262_144))
+    assert compressor._config_context_length == 262_144
+    assert compressor.context_length == 262_144
+    assert agent._config_context_length == 262_144
+
+    # Second sync with an already populated seen-signature must still re-apply
+    # when the pin changes again (no stale cache from the first sync).
+    _sync_with_cfg(monkeypatch, session, _providers_cfg(131_072))
+    assert compressor._config_context_length == 131_072
+    assert compressor.context_length == 131_072
+
+
+def test_live_sync_applies_entry_level_provider_pin(monkeypatch):
+    """A provider-level ``context_length`` (no per-model pin) is a documented
+    fallback: editing it must update the live compressor as well."""
+    from types import SimpleNamespace
+
+    compressor = ContextCompressor(model="any-model", config_context_length=100_000, quiet_mode=True)
+    compressor._config_context_length = 100_000
+    agent = SimpleNamespace(
+        model="any-model",
+        provider="custom:legacy",
+        base_url="https://legacy.example.com/v1",
+        context_compressor=compressor,
+        compression_enabled=True,
+        compression_idle_compact_after_seconds=0,
+        codex_responses_native_compaction=False,
+        codex_responses_compact_threshold=200_000,
+        _config_context_length=100_000,
+    )
+    session = {"agent": agent, "session_key": "session-entry-pin"}
+    cfg = {
+        "custom_providers": [
+            {"name": "Legacy", "base_url": "https://legacy.example.com/v1", "context_length": 50_000}
+        ],
+        "compression": {},
+    }
+
+    _sync_with_cfg(monkeypatch, session, cfg)
+    assert compressor._config_context_length == 50_000
+    assert compressor.context_length == 50_000

@@ -55,6 +55,39 @@ it('prefers the snapshot tool list over a single last_tool fallback', () => {
   const [row] = mergeAgentRoster([], data)
   expect(row?.tools).toEqual(['read_file("/a")', 'search_files("needle")', 'terminal("ls")'])
 
+  // A stale snapshot listing fewer tools than the live events must not replace
+  // the newer live history (count stays at the max, list must too).
+  const liveEvent: SubagentProgress = {
+    id: 'child',
+    goal: 'inspect',
+    depth: 0,
+    index: 0,
+    parentId: null,
+    notes: [],
+    thinking: [],
+    tools: ['read_file("/a")', 'search_files("needle")', 'terminal("ls")', 'vision_analyze("/b")'],
+    taskCount: 1,
+    status: 'running',
+    toolCount: 4
+  }
+  const [staleMerge] = mergeAgentRoster(
+    [liveEvent],
+    {
+      subagents: [
+        {
+          subagent_id: 'child',
+          status: 'running',
+          tool_count: 3,
+          last_tool: 'terminal',
+          tools: ['read_file("/a")', 'search_files("needle")', 'terminal("ls")']
+        }
+      ],
+      delegations: []
+    }
+  )
+  expect(staleMerge?.toolCount).toBe(4)
+  expect(staleMerge?.tools).toHaveLength(4)
+
   const [fallback] = mergeAgentRoster([], {
     subagents: [{ subagent_id: 'old', tool_count: 1, last_tool: 'terminal' }],
     delegations: []

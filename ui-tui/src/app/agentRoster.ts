@@ -49,14 +49,22 @@ export function mergeAgentRoster(events: SubagentProgress[], data: SubagentListR
       toolCount: Math.max(s.tool_count ?? 0, previous?.toolCount ?? 0),
       // The snapshot carries the long history (up to 50) for background
       // dispatches whose live events ended with the spawning turn. Fall back to
-      // the live rows only while the snapshot has not caught up yet.
-      tools: s.tools?.length
-        ? s.tools
-        : previous?.tools.length
-          ? previous.tools
-          : s.last_tool
-            ? [s.last_tool]
-            : []
+      // the live rows only while the snapshot has not caught up yet — a stale
+      // snapshot listing FEWER tools than the live rows must not hide them.
+      tools: (() => {
+        const snapshotTools = s.tools ?? []
+        const snapshotCount = Math.max(s.tool_count ?? 0, snapshotTools.length)
+        if (previous && (previous.tools.length > snapshotTools.length || previous.toolCount > snapshotCount)) {
+          return previous.tools
+        }
+        if (snapshotTools.length) {
+          return snapshotTools
+        }
+        if (previous?.tools.length) {
+          return previous.tools
+        }
+        return s.last_tool ? [s.last_tool] : []
+      })()
     })
   }
 

@@ -150,7 +150,7 @@ def test_garbage_and_partial_lines_stay_queued_while_valid_record_is_delivered(m
 def test_each_agent_steers_only_its_own_session(make_agent, steer_file):
     _queue(steer_file, "hello")
     agent_b, client_b = make_agent(sid="local-b")
-    agent_a, client_a = make_agent(sid="local-a")
+    _agent_a, client_a = make_agent(sid="local-a")
 
     agent_b._drain_external_steer()
 

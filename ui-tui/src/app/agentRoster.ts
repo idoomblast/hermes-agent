@@ -48,13 +48,13 @@ export function mergeAgentRoster(events: SubagentProgress[], data: SubagentListR
       status: previous && previous.status !== 'queued' ? previous.status : snapshotStatus,
       toolCount: Math.max(s.tool_count ?? 0, previous?.toolCount ?? 0),
       // The snapshot carries the long history (up to 50) for background
-      // dispatches whose live events ended with the spawning turn. Fall back to
-      // the live rows only while the snapshot has not caught up yet — a stale
-      // snapshot listing FEWER tools than the live rows must not hide them.
+      // dispatches whose live events ended with the spawning turn. Freshness is
+      // judged by tool_count, not by list length: the producer dedupes adjacent
+      // identical entries, so a NEWER snapshot can legitimately be shorter.
       tools: (() => {
         const snapshotTools = s.tools ?? []
         const snapshotCount = Math.max(s.tool_count ?? 0, snapshotTools.length)
-        if (previous && (previous.tools.length > snapshotTools.length || previous.toolCount > snapshotCount)) {
+        if (previous && previous.toolCount > snapshotCount) {
           return previous.tools
         }
         if (snapshotTools.length) {

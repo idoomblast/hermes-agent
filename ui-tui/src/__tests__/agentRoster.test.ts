@@ -88,6 +88,26 @@ it('prefers the snapshot tool list over a single last_tool fallback', () => {
   expect(staleMerge?.toolCount).toBe(4)
   expect(staleMerge?.tools).toHaveLength(4)
 
+  // A genuinely NEWER snapshot may carry a SHORTER list (the producer dedupes
+  // adjacent identical entries), so tool_count decides freshness, not length.
+  const [dedupedNewer] = mergeAgentRoster(
+    [liveEvent],
+    {
+      subagents: [
+        {
+          subagent_id: 'child',
+          status: 'running',
+          tool_count: 6,
+          last_tool: 'terminal',
+          tools: ['terminal("ls")', 'read_file("/c")']
+        }
+      ],
+      delegations: []
+    }
+  )
+  expect(dedupedNewer?.toolCount).toBe(6)
+  expect(dedupedNewer?.tools).toEqual(['terminal("ls")', 'read_file("/c")'])
+
   const [fallback] = mergeAgentRoster([], {
     subagents: [{ subagent_id: 'old', tool_count: 1, last_tool: 'terminal' }],
     delegations: []

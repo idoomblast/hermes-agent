@@ -95,7 +95,9 @@ class GatewayAgentCacheMixin:
                                 str(cp_model_cfg.get("context_length")),
                             )
                         )
-            out["custom_providers.context_lengths"] = tuple(sorted(cp_triples))
+            # Config ORDER is the resolver's precedence (first route/model match wins);
+            # sorting would hide a reorder that changes the cold-start winner.
+            out["custom_providers.context_lengths"] = tuple(cp_triples)
         return out
 
     # Kept for the process lifetime: loading a provider imports its plugin module, and this runs on every inbound message.

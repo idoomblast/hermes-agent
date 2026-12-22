@@ -297,6 +297,20 @@ class TestExtractCacheBustingConfig:
             "custom_providers.context_lengths"
         ] == out_a["custom_providers.context_lengths"]
 
+        # Two entries sharing the route/model resolve to the FIRST pin; swapping
+        # their order can change that winner and must change the signature.
+        two = {
+            "custom_providers": [
+                {"name": "A", "base_url": "https://p.example/v1", "models": {"model-a": {"context_length": 200_000}}},
+                {"name": "B", "base_url": "https://p.example/v1", "models": {"model-a": {"context_length": 400_000}}},
+            ]
+        }
+        swapped = {"custom_providers": list(reversed(two["custom_providers"]))}
+        assert (
+            _Runner._extract_cache_busting_config(two)["custom_providers.context_lengths"]
+            != _Runner._extract_cache_busting_config(swapped)["custom_providers.context_lengths"]
+        )
+
     # -- Provider-declared identity (MemoryProvider.identity_signature) ------
 
     @staticmethod

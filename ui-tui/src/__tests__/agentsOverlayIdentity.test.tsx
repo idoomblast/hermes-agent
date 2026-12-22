@@ -160,21 +160,26 @@ it('clears the replay grace when the live roster recovers before the timer fires
   try {
     await delay(120)
     mounted.clear()
-    // Transient empty: grace starts.
+    // Transient empty: the grace window opens.
     applyAgentSnapshot('owner', { subagents: [], delegations: [] })
     await delay(200)
     expect(mounted.output).not.toContain('archived-goal')
 
-    // Roster recovers BEFORE the 2.5s timer: the grace must be cleared, not left
-    // set with a cancelled timer.
+    // Roster recovers BEFORE the 2.5s timer. Its timer is cancelled, so the
+    // grace flag must be cleared with it instead of staying stale.
     applyAgentSnapshot('owner', { subagents: [snapRow('alpha', 'alpha-goal')], delegations: [] })
     await delay(200)
-    mounted.clear()
-    // A fresh empty transition must start a NEW grace and replay only after it.
+
+    // Move to the archived turn, empty the roster there (a run where the
+    // grace must not re-arm), then step back to the live list: with a stale
+    // flag the archived fallback would stay suppressed with no timer alive.
+    mounted.stdin.write('<')
+    await delay(150)
     applyAgentSnapshot('owner', { subagents: [], delegations: [] })
-    await delay(200)
-    expect(mounted.output).not.toContain('archived-goal')
-    await vi.waitFor(() => expect(mounted.output).toContain('archived-goal'), { timeout: 4000 })
+    await delay(150)
+    mounted.clear()
+    mounted.stdin.write('>')
+    await vi.waitFor(() => expect(mounted.output).toContain('archived-goal'), { timeout: 1200 })
   } finally {
     mounted.view.unmount()
     mounted.view.cleanup()

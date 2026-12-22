@@ -39,19 +39,20 @@ def test_unresolved_override_falls_back_to_default_binary_and_flags(monkeypatch,
 
 
 def test_install_fallback_never_gets_unresolved_override_arguments(monkeypatch, tmp_path):
-    monkeypatch.setattr("agent.lsp.servers.shutil.which",
-                        lambda command: "/usr/bin/pyright-langserver" if command == "pyright-langserver" else None)
+    """Override unresolved AND nothing on PATH: the install result is selected
+    with the default ``--stdio`` flag, never the stale override's arguments."""
+    monkeypatch.setattr("agent.lsp.servers.shutil.which", lambda command: None)
     monkeypatch.setattr("agent.lsp.servers._detect_python", lambda root: None)
     monkeypatch.setattr("pm.env_for", lambda package: {"PATH": "/usr/bin"})
     monkeypatch.setattr("agent.lsp.install.try_install", lambda pkg, strategy: "/opt/pyright/pyright-langserver")
 
     ctx = ServerContext(
         workspace_root=str(tmp_path),
-        install_strategy="manual",
+        install_strategy="auto",
         binary_overrides={"pyright": ["ty", "server"]},
     )
 
     spec = _spawn_pyright(str(tmp_path), ctx)
 
     assert spec is not None
-    assert spec.command == ["/usr/bin/pyright-langserver", "--stdio"]
+    assert spec.command == ["/opt/pyright/pyright-langserver", "--stdio"]

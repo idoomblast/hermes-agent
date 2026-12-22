@@ -37,6 +37,15 @@ const isBarrierMessage = (msg: Msg | undefined) => {
     return true
   }
 
+  // Reasoning owns the calls that follow it: a later tool opens a shelf under
+  // the reasoning that preceded it instead of merging back into an older
+  // shelf above it. It stays a *holder* (canHoldToolShelf) — the barrier is
+  // only checked after the fallback is recorded, so the call right below it
+  // still lands here.
+  if (msg.kind === 'trail' && msg.thinking?.trim()) {
+    return true
+  }
+
   return false
 }
 

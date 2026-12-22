@@ -141,11 +141,8 @@ def _markers_root(markers: Optional[Sequence[str]], excludes: Sequence[str] = ()
 
 def _find_binary(ctx: ServerContext, server_id: str, which: Sequence[str], install_pkg: Optional[str]) -> Optional[str]:
     """Config override → PATH → (optional) auto-install; ``None`` when nothing resolves."""
-    override = ctx.binary_overrides.get(server_id)
-    if override and override[0]:
-        candidate = override[0]
-        bin_path = candidate if os.path.exists(candidate) else _which(candidate)
-    else:
+    bin_path = _resolve_override(ctx, server_id)
+    if bin_path is None:
         bin_path = _which(*which)
     if bin_path is None and install_pkg is not None:
         from agent.lsp.install import try_install
@@ -205,9 +202,17 @@ def _spawn_pyright(root: str, ctx: ServerContext) -> Optional[SpawnSpec]:
     if bin_path is None:
         return None
     # If the user provided a full-command override (e.g. ``["ty", "server"]``),
-    # use its args instead of the default ``--stdio``.
+    # use its args instead of the default ``--stdio`` — but only when the
+    # override itself resolved to this executable. A stale/unresolvable
+    # override falls back to the default binary and must keep its own flags.
     override_cmd = ctx.binary_overrides.get("pyright")
-    if override_cmd and len(override_cmd) > 1:
+    resolved_override = _resolve_override(ctx, "pyright")
+    if (
+        override_cmd
+        and len(override_cmd) > 1
+        and resolved_override
+        and os.path.abspath(resolved_override) == os.path.abspath(bin_path)
+    ):
         command = [bin_path] + list(override_cmd[1:])
     else:
         command = [bin_path, "--stdio"]

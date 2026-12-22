@@ -800,7 +800,15 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       return
     }
 
-    if (historyIndex === 0 && prev > 0 && liveSubagents.length === 0) {
+    // A recovered roster (or a non-live history view) invalidates any pending
+    // grace: once its timer is cancelled on recovery the flag must not stay
+    // set, or the archived fallback stays suppressed with no timer to clear it.
+    if (historyIndex !== 0 || liveSubagents.length > 0) {
+      setReplayGrace(false)
+      return
+    }
+
+    if (prev > 0) {
       // Grace period: background/external subagents outlive the turn that
       // spawned them.  Their live record can be missing for one snapshot poll
       // right after idle(), which used to strand the overlay in a stale

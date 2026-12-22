@@ -142,3 +142,41 @@ it('does not flip to the archived replay during the grace after the live roster 
     mounted.view.cleanup()
   }
 })
+
+it('clears the replay grace when the live roster recovers before the timer fires', async () => {
+  patchUiState({ sid: 'owner' })
+  $spawnHistory.set([
+    {
+      finishedAt: 2,
+      id: 'snap-1',
+      label: 'previous',
+      sessionId: 'owner',
+      startedAt: 1,
+      subagents: [progress('archived', 'archived-goal')]
+    }
+  ])
+  applyAgentSnapshot('owner', { subagents: [snapRow('alpha', 'alpha-goal')], delegations: [] })
+  const mounted = mountOverlay(vi.fn(async () => ({})))
+  try {
+    await delay(120)
+    mounted.clear()
+    // Transient empty: grace starts.
+    applyAgentSnapshot('owner', { subagents: [], delegations: [] })
+    await delay(200)
+    expect(mounted.output).not.toContain('archived-goal')
+
+    // Roster recovers BEFORE the 2.5s timer: the grace must be cleared, not left
+    // set with a cancelled timer.
+    applyAgentSnapshot('owner', { subagents: [snapRow('alpha', 'alpha-goal')], delegations: [] })
+    await delay(200)
+    mounted.clear()
+    // A fresh empty transition must start a NEW grace and replay only after it.
+    applyAgentSnapshot('owner', { subagents: [], delegations: [] })
+    await delay(200)
+    expect(mounted.output).not.toContain('archived-goal')
+    await vi.waitFor(() => expect(mounted.output).toContain('archived-goal'), { timeout: 4000 })
+  } finally {
+    mounted.view.unmount()
+    mounted.view.cleanup()
+  }
+})

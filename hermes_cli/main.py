@@ -2675,6 +2675,7 @@ def _guard_noninteractive_user_config(args) -> None:
     is_noninteractive = (
         bool(getattr(args, "oneshot", None))
         or bool(getattr(args, "query", None))
+        or bool(getattr(args, "query_file", None))
     )
     if not is_noninteractive:
         return

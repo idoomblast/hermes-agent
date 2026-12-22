@@ -115,3 +115,33 @@ class TestExplicitQueryBeatsAmbientTui:
         m.cmd_chat(args)
         assert calls["cli_main"]["query"] == "hello"
         assert calls["cli_main"]["oneshot"] is False
+
+
+class TestQueryFileGuardParity:
+    """A file-backed query must hit the same fail-closed noninteractive config
+    guard a literal ``-q`` does (the guard runs before the file is read)."""
+
+    def test_query_file_is_treated_as_noninteractive_by_the_guard(self, tmp_path, monkeypatch):
+        import logging
+
+        import hermes_cli.main as main_mod
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("HERMES_IGNORE_USER_CONFIG", raising=False)
+        (tmp_path / "config.yaml").write_text("model: [unterminated\n", encoding="utf-8")
+        args = _args(query=None, query_file=str(tmp_path / "q.txt"))
+        assert args.query is None  # file has not been read yet at guard time
+
+        with pytest.raises(SystemExit) as exc:
+            main_mod._guard_noninteractive_user_config(args)
+
+        assert exc.value.code == 2
+        assert getattr(args, "_noninteractive_config_validated", False) is False
+
+    def test_query_file_guard_does_not_validate_when_query_is_absent(self, monkeypatch):
+        import hermes_cli.main as main_mod
+
+        monkeypatch.delenv("HERMES_HOME", raising=False)
+        args = _args(query=None, query_file=None)
+        main_mod._guard_noninteractive_user_config(args)
+        assert not getattr(args, "_noninteractive_config_validated", False)

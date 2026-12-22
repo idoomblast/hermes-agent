@@ -442,3 +442,64 @@ def test_signature_tracks_custom_provider_context_pins():
         ("https://omni.idoom.me/v1", "glm-5.3", "512000"),
     )
     assert sig_a != sig_b
+
+
+def _custom_provider_cfg(context_length):
+    return {
+        "custom_providers": [
+            {
+                "name": "OmniIdoomAI",
+                "base_url": "https://omni.idoom.me/v1",
+                "models": {"glm-5.3": {"context_length": context_length}},
+            }
+        ],
+        "compression": {},
+    }
+
+
+def _custom_provider_session():
+    from types import SimpleNamespace
+
+    compressor = ContextCompressor(
+        model="glm-5.3",
+        config_context_length=512_000,
+        quiet_mode=True,
+    )
+    compressor._config_context_length = 512_000
+    agent = SimpleNamespace(
+        model="glm-5.3",
+        provider="custom:omniidoomai",
+        base_url="https://omni.idoom.me/v1",
+        context_compressor=compressor,
+        compression_enabled=True,
+        compression_idle_compact_after_seconds=0,
+        codex_responses_native_compaction=False,
+        codex_responses_compact_threshold=200_000,
+        _config_context_length=512_000,
+    )
+    return {"agent": agent, "session_key": "session-cp"}, compressor
+
+
+def test_live_sync_applies_changed_custom_provider_context_pin(monkeypatch):
+    session, compressor = _custom_provider_session()
+    assert compressor.context_length == 512_000
+
+    _sync_with_cfg(monkeypatch, session, _custom_provider_cfg(262_144))
+
+    assert compressor._config_context_length == 262_144
+    assert compressor.context_length == 262_144
+    assert session["agent"]._config_context_length == 262_144
+    assert compressor.custom_providers[0]["models"]["glm-5.3"]["context_length"] == 262_144
+
+
+def test_removed_custom_provider_pin_reinfers_context(monkeypatch):
+    import agent.context_compressor as cc_mod
+
+    session, compressor = _custom_provider_session()
+    monkeypatch.setattr(cc_mod, "get_model_context_length", lambda *a, **k: 1_000_000)
+
+    _sync_with_cfg(monkeypatch, session, {"custom_providers": [], "compression": {}})
+
+    assert compressor._config_context_length is None
+    assert session["agent"]._config_context_length is None
+    assert compressor.context_length == 1_000_000

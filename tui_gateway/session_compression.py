@@ -148,7 +148,17 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
         cc.threshold_percent = pct
     # Same scoping rule as construction and the switch path: the pin describes the configured default
     # route, so a session that /model-switched elsewhere must not have it re-applied on a config save
-    # (None = absent, invalid, or scoped out).
+    # (None = absent, invalid, or scoped out). Construction also resolves a route-matching
+    # custom_providers pin; the live path gets the fresh table before both lookups.
+    from hermes_cli.config import get_compatible_custom_providers
+    try:
+        _custom_providers = get_compatible_custom_providers(cfg)
+    except Exception:
+        _raw_cp = cfg.get("custom_providers")
+        _custom_providers = _raw_cp if isinstance(_raw_cp, list) else []
+    agent._custom_providers = _custom_providers
+    if hasattr(cc, "custom_providers"):
+        cc.custom_providers = _custom_providers or None
     new_ctx = config_context_length_for_runtime(agent, cfg)
     if new_ctx is not None:
         # Both cached copies: the compressor's (its own re-resolution) and the agent's

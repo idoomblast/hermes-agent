@@ -1555,36 +1555,45 @@ def set_config_context_length(agent, value: Optional[int]) -> None:
 
 
 def config_context_length_for_runtime(agent, config=None) -> Optional[int]:
-    """Re-read the durable ``model.context_length`` pin for ``agent``'s CURRENT runtime, or ``None``.
+    """Re-read the durable context-length pin for ``agent``'s CURRENT runtime, or ``None``.
 
-    Single re-derivation point for the cached pin: construction resolves it once, and every live path
-    that re-resolves a runtime used to clear the cached copy without re-reading the config — so a
-    model/provider switch or a Desktop config round-trip silently dropped a ceiling the user still had
-    on disk, and resolution fell through to probing / catalog metadata / the 256K fallback (#116467).
-
-    Reuses construction's own scoping (``_scope_context_length_to_default_runtime``): the pin describes
-    the configured default route, so an unrelated runtime never inherits it.
+    Mirrors construction: ``model.context_length`` (only when it describes the configured
+    default runtime) followed by a route-matching ``custom_providers`` entry's per-model
+    ``context_length`` pin. Live sync used to resolve only the first, so editing a
+    custom-provider pin changed the TUI signature without updating the live compressor.
     """
     try:
-        from hermes_cli.config import get_compatible_custom_providers, load_config
+        from hermes_cli.config import get_compatible_custom_providers, get_custom_provider_context_length, load_config
         _agent_cfg = config if isinstance(config, dict) else load_config()
         if not isinstance(_agent_cfg, dict):
             return None
         _model_section = _agent_cfg.get("model", {})
         if not isinstance(_model_section, dict):
-            return None
+            _model_section = {}
+        _custom_providers = get_compatible_custom_providers(_agent_cfg)
+        _resolved: Optional[int] = None
         _pin = _model_section.get("context_length")
-        if _pin is None or isinstance(_pin, bool):
-            return None
-        _pin = int(_pin)
-        if _pin <= 0:
-            return None
-        return _scope_context_length_to_default_runtime(
-            agent, _agent_cfg, _model_section, get_compatible_custom_providers(_agent_cfg),
-            _pin, str(getattr(agent, "base_url", "") or ""),
-        )
+        if _pin is not None and not isinstance(_pin, bool):
+            try:
+                _pin = int(_pin)
+            except (TypeError, ValueError):
+                _pin = None
+            if _pin is not None and _pin > 0:
+                _resolved = _scope_context_length_to_default_runtime(
+                    agent, _agent_cfg, _model_section, _custom_providers, _pin,
+                    str(getattr(agent, "base_url", "") or ""),
+                )
+        if _resolved is None and _custom_providers:
+            _cp_ctx = get_custom_provider_context_length(
+                model=str(getattr(agent, "model", "") or ""),
+                base_url=str(getattr(agent, "base_url", "") or ""),
+                custom_providers=_custom_providers,
+            )
+            if _cp_ctx:
+                _resolved = int(_cp_ctx)
+        return _resolved
     except Exception:
-        logger.debug("Could not re-read model.context_length for the current runtime", exc_info=True)
+        logger.debug("Could not re-read context-length pins for the current runtime", exc_info=True)
         return None
 
 

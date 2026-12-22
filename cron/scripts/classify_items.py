@@ -61,7 +61,10 @@ def _build_prompt(items: list[dict[str, Any]], criteria: str) -> str:
         # Compact view of the salient fields; the whole object when none are present.
         view = {k: item[k] for k in _VIEW_KEYS if k in item} or item
         lines.append(f"[{i}] {json.dumps(view, ensure_ascii=False)[:1200]}")
-    lines.append("\nReturn the JSON array of scores now (one object per item, same order).")
+    lines.append(
+        '\nReturn the JSON array of scores now (one object per item, same order). '
+        'Each object MUST be {"index": <0-based integer>, "score": <0-10 integer>, "reason": "<short>"}.'
+    )
     return "\n".join(lines)
 
 
@@ -88,13 +91,27 @@ def _parse_scores(content: str, n_items: int) -> dict[int, dict[str, Any]]:
             return {}
     if not isinstance(arr, list):
         return {}
-    return {
-        obj["index"]: obj
-        for obj in arr
-        if isinstance(obj, dict)
-        and isinstance(obj.get("index"), int)
-        and 0 <= obj["index"] < n_items
-    }
+    out: dict[int, dict[str, Any]] = {}
+    for pos, obj in enumerate(arr):
+        if not isinstance(obj, dict):
+            continue
+        idx = obj.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int):
+            # Models routinely honour "same order" without echoing index; fall back to position.
+            idx = pos
+        if not 0 <= idx < n_items or idx in out:
+            continue
+        score = obj.get("score")
+        if isinstance(score, bool):
+            continue
+        if isinstance(score, (int, float)):
+            obj = {**obj, "score": int(score)}
+        elif isinstance(score, str) and score.strip().lstrip("-").isdigit():
+            obj = {**obj, "score": int(score.strip())}
+        row: dict[str, Any] = {str(k): v for k, v in obj.items()}
+        row["index"] = idx
+        out[idx] = row
+    return out
 
 
 def _render_text(surfaced: list) -> str:

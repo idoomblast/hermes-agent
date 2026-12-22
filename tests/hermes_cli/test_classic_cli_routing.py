@@ -52,3 +52,66 @@ def test_query_runs_main_hermes_cli(routed):
     m, calls = routed
     m.cmd_chat(_args(query="hello"))
     assert calls["cli_main"]["query"] == "hello" and "gateway" not in calls
+
+
+class TestExplicitQueryBeatsAmbientTui:
+    """An explicit query yields an ambient TUI to classic one-shot chat."""
+
+    def test_query_with_reasoning_runs_classic_oneshot_not_tui(self, routed, monkeypatch):
+        m, calls = routed
+        monkeypatch.setattr(m, "_resolve_use_tui", lambda args: True)
+
+        def _not_reached(args):
+            raise AssertionError("TUI flag validation ran after query yield")
+
+        monkeypatch.setattr(m, "_refuse_unforwarded_tui_flags", _not_reached)
+        args = _args(query="hello", reasoning="high")
+        m.cmd_chat(args)
+        assert calls["cli_main"]["query"] == "hello"
+        assert calls["cli_main"]["oneshot"] is True
+        assert calls["cli_main"]["reasoning"] == "high"
+        assert "gateway" not in calls
+
+    def test_query_file_is_read_before_surface_decision(self, routed, monkeypatch, tmp_path):
+        m, calls = routed
+        qf = tmp_path / "q.txt"
+        qf.write_text("from the file", encoding="utf-8")
+        monkeypatch.setattr(m, "_resolve_use_tui", lambda args: True)
+        args = _args(query=None, query_file=str(qf))
+        m.cmd_chat(args)
+        assert calls["cli_main"]["query"] == "from the file"
+        assert calls["cli_main"]["oneshot"] is True
+
+    def test_explicit_tui_flag_still_keeps_tui_and_refuses_reasoning(self, routed, monkeypatch):
+        m, calls = routed
+        monkeypatch.setattr(m, "_resolve_use_tui", lambda args: True)
+        args = _args(query="hello", reasoning="high", tui=True)
+        with pytest.raises(SystemExit) as exc:
+            m.cmd_chat(args)
+        assert exc.value.code == 2
+        assert "cli_main" not in calls
+
+    def test_explicit_tui_flag_keeps_tui_for_query(self, routed, monkeypatch):
+        m, calls = routed
+        monkeypatch.setattr(m, "_resolve_use_tui", lambda args: True)
+        launched = {}
+
+        def _fake_launch(*a, **k):
+            launched["args"] = (a, k)
+            raise SystemExit(0)
+
+        monkeypatch.setattr(m, "_launch_tui", _fake_launch)
+        monkeypatch.setattr(m, "_refuse_unforwarded_tui_flags", lambda args: None)
+        args = _args(query="hello", tui=True)
+        with pytest.raises(SystemExit):
+            m.cmd_chat(args)
+        assert "args" in launched
+        assert "cli_main" not in calls
+
+    def test_non_tui_query_keeps_existing_oneshot_contract(self, routed, monkeypatch):
+        m, calls = routed
+        monkeypatch.setattr(m, "_resolve_use_tui", lambda args: False)
+        args = _args(query="hello")
+        m.cmd_chat(args)
+        assert calls["cli_main"]["query"] == "hello"
+        assert calls["cli_main"]["oneshot"] is False

@@ -1416,6 +1416,23 @@ _CHAT_PASSTHROUGH = (
 )
 
 
+def _resolve_chat_surface(args) -> tuple[bool, bool]:
+    """``(use_tui, explicit_query_yielded)`` for ``cmd_chat``.
+
+    Local fork policy: an explicit ``-q/--query`` (including one read from
+    ``--query-file``) is a single-query classic run. A stale/exported
+    ``HERMES_TUI=1`` (or ``display.interface: tui``) must NOT hijack it into an
+    interactive TUI session with the query injected as a startup prompt. Only
+    an explicit ``--tui``/``--native`` keeps the TUI. The second value carries
+    the finite-mode decision to classic chat so a real TTY answers and exits
+    instead of seeding an interactive session.
+    """
+    use_tui = _resolve_use_tui(args)
+    explicit_tui = bool(getattr(args, "tui", False) or getattr(args, "tui_native", False))
+    yielded = bool(use_tui and getattr(args, "query", None) and not explicit_tui)
+    return (False if yielded else use_tui), yielded
+
+
 def cmd_chat(args):
     """Run interactive chat CLI."""
     from hermes_cli.stream_json import stream_json_requested
@@ -1427,16 +1444,18 @@ def cmd_chat(args):
     _apply_safe_mode(args)
     _apply_user_config_bypass(args)
     _guard_noninteractive_user_config(args)
-    use_tui = _resolve_use_tui(args)
+    # Read --query-file before the surface decision so a file-backed query gets
+    # the same explicit-query contract as -q/--query.
+    from hermes_cli.main_query_file import _read_query_file
+    _read_query_file(args)
+
+    use_tui, query_oneshot = _resolve_chat_surface(args)
+    if query_oneshot:
+        # Carry the finite-mode decision through: a TTY must answer and exit
+        # instead of seeding an interactive session.
+        args.oneshot_exit = True
     if use_tui:
         _refuse_unforwarded_tui_flags(args)
-
-    # Local patch (idoomblast fork): an explicit -q/--query means one-shot.
-    # A stale/exported HERMES_TUI=1 (or display.interface: tui config) must
-    # NOT hijack it into an interactive TUI session with the query injected
-    # as a startup prompt. Only an explicit --tui flag keeps the TUI.
-    if use_tui and getattr(args, "query", None) and not getattr(args, "tui", False):
-        use_tui = False
 
     _resolve_chat_session_args(args, use_tui)
 
@@ -1487,9 +1506,6 @@ def cmd_chat(args):
             accept_hooks=getattr(args, "accept_hooks", False),
             **passthrough,
         )
-
-    from hermes_cli.main_query_file import _read_query_file
-    _read_query_file(args)
 
     safe_mode = getattr(args, "safe_mode", False)
     kwargs = {

@@ -147,15 +147,28 @@ def test_garbage_and_partial_lines_stay_queued_while_valid_record_is_delivered(m
     assert remaining.endswith(b'{"text": "unterminated"')
 
 
-def test_each_agent_steers_only_its_own_session(make_agent, steer_file):
-    _queue(steer_file, "hello")
-    agent_b, client_b = make_agent(sid="local-b")
-    _agent_a, client_a = make_agent(sid="local-a")
+def test_two_private_queues_steer_their_own_sessions(make_agent, tmp_path, monkeypatch):
+    """Each CLI process owns a private queue path; consuming one must not touch
+    the other's file or address the other's session."""
+    path_a = tmp_path / "a.jsonl"
+    path_b = tmp_path / "b.jsonl"
+    _queue(path_a, "for-a")
+    _queue(path_b, "for-b")
 
+    agent_a, client_a = make_agent(sid="local-a")
+    agent_b, client_b = make_agent(sid="local-b")
+
+    monkeypatch.setenv("HERMES_FLEET_STEER_FILE", str(path_a))
+    agent_a._drain_external_steer()
+    monkeypatch.setenv("HERMES_FLEET_STEER_FILE", str(path_b))
     agent_b._drain_external_steer()
 
+    assert [c["text"] for c in _steer_calls(client_a)] == ["for-a"]
+    assert [c["session_id"] for c in _steer_calls(client_a)] == ["local-a"]
+    assert [c["text"] for c in _steer_calls(client_b)] == ["for-b"]
     assert [c["session_id"] for c in _steer_calls(client_b)] == ["local-b"]
-    assert _steer_calls(client_a) == []
+    assert path_a.read_text(encoding="utf-8") == ""
+    assert path_b.read_text(encoding="utf-8") == ""
 
 
 def test_core_tool_boundary_no_longer_reads_the_process_env(steer_file):

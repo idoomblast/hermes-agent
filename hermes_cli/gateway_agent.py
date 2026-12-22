@@ -13,6 +13,7 @@ from typing import Any
 
 import json
 import logging
+import os
 import queue
 import re
 import threading
@@ -33,6 +34,87 @@ _POLL = 0.1
 # ``steer()`` / ``redirect()``'s reply when the owner consumed the text as a typed voice stop (TUI-26):
 # truthy, so a caller that only asks "taken?" never re-queues it.
 VOICE_STOPPED = "voice_stopped"
+
+# Supervisor steering for a dispatch running as a CLI client of this gateway:
+# the supervisor exports a private JSONL queue path in THIS process's env.
+# Only this client process has it and owns the session — the shared gateway
+# never reads the env (it may host several sessions). Messages are forwarded
+# through ``session.steer`` for this client's own authenticated session; the
+# file keeps every record not accepted yet.
+_EXTERNAL_STEER_ENV = "HERMES_FLEET_STEER_FILE"
+_EXTERNAL_STEER_MAX_MESSAGES = 5
+_EXTERNAL_STEER_MAX_CHARS = 4000
+
+
+def _external_steer_path() -> str | None:
+    raw = os.environ.get(_EXTERNAL_STEER_ENV)
+    return raw.strip() if raw and raw.strip() else None
+
+
+def _lock_steer_file(fh) -> None:
+    try:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        pass
+
+
+def _unlock_steer_file(fh) -> None:
+    try:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except (ImportError, OSError):
+        pass
+
+
+def _parse_external_steer(lines: list[bytes], limit: int) -> list[tuple[bytes, str]]:
+    picked: list[tuple[bytes, str]] = []
+    for raw in lines:
+        if not raw.endswith(b"\n"):
+            continue  # an unterminated tail is an in-flight append, not a record
+        try:
+            item = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        text = item.get("text") if isinstance(item, dict) else item if isinstance(item, str) else None
+        text = str(text or "").strip()
+        if not text:
+            continue
+        picked.append((raw, text[:_EXTERNAL_STEER_MAX_CHARS]))
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def _read_external_steer(path: str, limit: int = _EXTERNAL_STEER_MAX_MESSAGES) -> list[tuple[bytes, str]]:
+    """Read up to *limit* queued records without consuming any of them."""
+    with open(path, "r+b") as fh:
+        _lock_steer_file(fh)
+        try:
+            return _parse_external_steer(fh.read().splitlines(keepends=True), limit)
+        finally:
+            _unlock_steer_file(fh)
+
+
+def _consume_external_steer(path: str, consumed: list[bytes]) -> None:
+    """Remove only the delivered records; every other byte stays in the queue."""
+    if not consumed:
+        return
+    with open(path, "r+b") as fh:
+        _lock_steer_file(fh)
+        try:
+            lines = fh.read().splitlines(keepends=True)
+            for raw in consumed:
+                try:
+                    lines.remove(raw)
+                except ValueError:
+                    continue
+            fh.seek(0)
+            fh.write(b"".join(lines))
+            fh.truncate()
+            fh.flush()
+        finally:
+            _unlock_steer_file(fh)
 
 _RESULT_DEFAULTS = {
     "final_response": "", "failed": False, "partial": False, "error": None, "failure_reason": None,
@@ -271,6 +353,7 @@ class GatewayAgent:
         # Part of the _compress_context seam: it sets the owner's report here and compress_now reads it.
         self.compression_summary = None
         self._generation = None
+        self._external_steer_at = 0.0
         self._admission = None
         self._turn = None  # a turn a later one replaced stops taking frames
         self._epoch = None  # the connection epoch this turn was submitted on
@@ -784,6 +867,37 @@ class GatewayAgent:
     def steer(self, text):
         return self._correct("steer", text)
 
+    def _drain_external_steer(self) -> None:
+        """Forward queued supervisor steering into THIS session via ``session.steer``.
+
+        Reads the private JSONL queue exported to this CLI process, steers the
+        session this process owns (the connection is authenticated for it), and
+        removes only the records the gateway accepted. Rejected/unaccepted
+        records stay queued in order for the next attempt.
+        """
+        path = _external_steer_path()
+        if not path or self._generation is None:
+            return
+        try:
+            records = _read_external_steer(path)
+        except OSError:
+            return
+        consumed: list[bytes] = []
+        for raw, text in records:
+            try:
+                verdict = self.steer(text)
+            except (GatewayClientError, GatewayRPCError):
+                break
+            if verdict is True or verdict == VOICE_STOPPED:
+                consumed.append(raw)
+                continue
+            break
+        if consumed:
+            try:
+                _consume_external_steer(path, consumed)
+            except OSError:
+                logger.debug("could not consume delivered external steer", exc_info=True)
+
     def redirect(self, text):
         accepted = self._correct("redirect", text)
         if accepted is True:
@@ -1030,6 +1144,10 @@ class GatewayAgent:
         while self._owns(turn):
             if self._expired():
                 return {"status": "interrupted", "outcome": "cancelled", "_settle_timeout": True}
+            now = time.monotonic()
+            if now >= getattr(self, "_external_steer_at", 0.0):
+                self._external_steer_at = now + 0.25
+                self._drain_external_steer()
             try:
                 frame = events.get(timeout=_POLL)
             except queue.Empty:

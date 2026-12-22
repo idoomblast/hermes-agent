@@ -685,6 +685,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
   const [filter, setFilter] = useState<FilterMode>('all')
   const [cursor, setCursor] = useState(0)
   const [flash, setFlash] = useState<string>('')
+  const [replayGrace, setReplayGrace] = useState(false)
   const stopRequest = useRef(0)
   const [now, setNow] = useState(() => Date.now())
   // cc-style view switching: list = full-width row picker, detail = full-width
@@ -700,19 +701,27 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
   // clears turn state and reappear on the next snapshot poll.
   const liveCountRef = useRef(liveSubagents.length)
   liveCountRef.current = liveSubagents.length
+  const historyLenRef = useRef(history.length)
+  historyLenRef.current = history.length
+
+  // Pinned detail/tail/steer target: identity (owner session + subagent id),
+  // never the row index — a refresh that drops A must not swap the open pane
+  // to whichever agent now occupies A's row.
+  const pinnedRef = useRef<{ sid: string | null; id: string } | null>(null)
+  const pinnedNodeRef = useRef<SubagentNode | null>(null)
 
   // ── Derived state ──────────────────────────────────────────────────
 
   const activeSnapshot = historyIndex > 0 ? history[historyIndex - 1] : null
-  // Instant fallback to history[0] the moment the live list clears — avoids
-  // a one-frame "no subagents" flash while the auto-follow effect fires.
-  // Do not swap an open detail/tail pane onto the archived turn snapshot:
-  // the live list clears the moment a background dispatch unregisters, and
-  // the archived copy may not carry its tool history (or the agent at all).
-  // The pinned node keeps the pane stable; the replay fallback applies again
-  // once the user is back in list mode.
+  // Instant fallback to history[0] once the live list clears (cold-open with no
+  // live agents / after the grace window), NEVER during the 2.5s grace itself:
+  // background dispatches can briefly vanish from the roster while running,
+  // and an instant replay flip both hides them and makes the grace meaningless.
+  const inReplayGrace =
+    replayGrace ||
+    (historyIndex === 0 && liveSubagents.length === 0 && mode === 'list' && prevLiveCountRef.current > 0)
   const justFinishedSnapshot =
-    historyIndex === 0 && liveSubagents.length === 0 && mode === 'list' ? (history[0] ?? null) : null
+    historyIndex === 0 && liveSubagents.length === 0 && mode === 'list' && !inReplayGrace ? (history[0] ?? null) : null
   const effectiveSnapshot = activeSnapshot ?? justFinishedSnapshot
   const replayMode = effectiveSnapshot != null
   const subagents = replayMode ? effectiveSnapshot.subagents : liveSubagents
@@ -725,17 +734,22 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
   const rows = useMemo(() => prepareRows(tree, sort, filter), [tree, sort, filter])
 
   const selected = rows[cursor] ?? null
+  const pinnedActive =
+    mode !== 'list' && pinnedRef.current && pinnedRef.current.sid === sid
+      ? (rows.find((node: SubagentNode) => node.item.id === pinnedRef.current!.id) ?? pinnedNodeRef.current)
+      : null
+  const active = pinnedActive ?? selected
   // Reading detail/tail must not blank when the live roster refreshes: a
   // finished or unregistered dispatch drops out of `subagents`, which made
   // `selected` null and rendered an empty detail pane mid-read. Keep the last
   // node we actually showed and fall back to it while a pane is open.
   const lastSelectedRef = useRef<SubagentNode | null>(null)
 
-  if (selected) {
-    lastSelectedRef.current = selected
+  if (active) {
+    lastSelectedRef.current = active
   }
 
-  const shown = selected ?? (mode === 'detail' || mode === 'tail' ? lastSelectedRef.current : null)
+  const shown = active ?? (mode === 'detail' || mode === 'tail' ? lastSelectedRef.current : null)
 
   const cols = stdout?.columns ?? 80
   const height = stdout?.rows ?? 24
@@ -782,24 +796,30 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     // resets the scroll position and can drop the dispatch they were
     // looking at from the roster entirely.
     if (mode !== 'list') {
+      setReplayGrace(false)
       return
     }
 
-    if (historyIndex === 0 && prev > 0 && liveSubagents.length === 0 && history.length > 0) {
+    if (historyIndex === 0 && prev > 0 && liveSubagents.length === 0) {
       // Grace period: background/external subagents outlive the turn that
       // spawned them.  Their live record can be missing for one snapshot poll
       // right after idle(), which used to strand the overlay in a stale
-      // turn-end replay while the agent was still running.
+      // turn-end replay while the agent was still running.  The list also
+      // must not flip to the archived replay during this window.
+      setReplayGrace(true)
       const timer = setTimeout(() => {
         if (liveCountRef.current === 0) {
-          setHistoryIndex(1)
-          setCursor(0)
-          setFlash(messages().hubs.agents.flash.turnFinished)
+          setReplayGrace(false)
+          if (historyLenRef.current > 0) {
+            setHistoryIndex(1)
+            setCursor(0)
+            setFlash(messages().hubs.agents.flash.turnFinished)
+          }
         }
       }, 2500)
       return () => clearTimeout(timer)
     }
-  }, [history.length, historyIndex, liveSubagents.length, mode])
+  }, [historyIndex, liveSubagents.length, mode])
 
   useEffect(() => {
     // Reset detail scroll on navigation so the top of the new node shows.
@@ -810,6 +830,8 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     // A history step loads a different snapshot; never keep the previous
     // turn's node pinned across it.
     lastSelectedRef.current = null
+    pinnedRef.current = null
+    pinnedNodeRef.current = null
   }, [historyIndex])
 
   useEffect(() => {
@@ -843,6 +865,21 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     } else {
       action()
     }
+  }
+
+  const openPane = (next: 'detail' | 'tail' | 'steer') => {
+    if (!selected) {
+      return
+    }
+    pinnedRef.current = { sid, id: selected.item.id }
+    pinnedNodeRef.current = selected
+    setMode(next)
+  }
+
+  const leavePane = () => {
+    pinnedRef.current = null
+    pinnedNodeRef.current = null
+    setMode('list')
   }
 
   const interrupt = async (id: string) => {
@@ -926,16 +963,16 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       return closeWithCleanup()
     }
 
-    if (ch === 'e' && selected && sid && !replayMode) {
-      return setMode('steer')
+    if (ch === 'e' && active && sid && !replayMode) {
+      return mode === 'list' ? openPane('steer') : setMode('steer')
     }
 
-    if (ch === 't' && !key.ctrl && selected) {
-      return setMode('tail')
+    if (ch === 't' && !key.ctrl && active) {
+      return mode === 'list' ? openPane('tail') : setMode('tail')
     }
 
-    if (ch === 'd' && !key.ctrl && selected) {
-      return setMode('detail')
+    if (ch === 'd' && !key.ctrl && active) {
+      return mode === 'list' ? openPane('detail') : setMode('detail')
     }
 
     if (ch === 'q') {
@@ -943,7 +980,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     }
 
     if (key.escape) {
-      return mode !== 'list' ? setMode('list') : closeWithCleanup()
+      return mode !== 'list' ? leavePane() : closeWithCleanup()
     }
 
     // Shared actions (both modes).
@@ -959,13 +996,13 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       return togglePause()
     }
 
-    if ((ch === 'x' || ch === 'X') && selected) {
-      return stop(selected, ch === 'X')
+    if ((ch === 'x' || ch === 'X') && active) {
+      return stop(active, ch === 'X')
     }
 
     if (mode === 'detail' || mode === 'tail') {
       if (key.leftArrow || ch === 'h') {
-        return setMode('list')
+        return leavePane()
       }
 
       if (key.pageUp || (key.ctrl && ch === 'u')) {
@@ -1004,8 +1041,8 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     }
 
     // List mode.
-    if ((key.return || key.rightArrow || ch === 'l') && selected) {
-      return setMode(key.return && !replayMode ? 'tail' : 'detail')
+    if ((key.return || key.rightArrow || ch === 'l') && active) {
+      return openPane(key.return && !replayMode ? 'tail' : 'detail')
     }
 
     if (key.upArrow || ch === 'k' || key.wheelUp) {
@@ -1087,8 +1124,8 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
         </Text>
       </Box>
 
-      {mode === 'steer' && selected && sid ? (
-        <AgentSteerForm cols={cols} gw={gw} id={selected.item.id} onClose={() => setMode('detail')} sid={sid} t={t} />
+      {mode === 'steer' && active && sid ? (
+        <AgentSteerForm cols={cols} gw={gw} id={active.item.id} onClose={() => setMode('detail')} sid={sid} t={t} />
       ) : rows.length === 0 && !shown ? (
         <Box flexDirection="column" flexGrow={1}>
           <Text color={t.color.muted}>{T.empty}</Text>

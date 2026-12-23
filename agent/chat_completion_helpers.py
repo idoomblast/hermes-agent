@@ -1897,18 +1897,31 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
     return False
 
 
-def _update_fallback_context_compressor(agent) -> None:
+def _update_fallback_context_compressor(agent, lmstudio_load=None) -> None:
     """Point compression limits at the fallback model's context window (not the primary's),
-    respecting the explicit model.context_length config override."""
+    respecting the destination route's own configured intent and LM Studio verification."""
     compressor = getattr(agent, "context_compressor", None)
     if not compressor:
         return
     from agent.model_metadata import get_model_context_length
+    try:
+        from hermes_cli.config import load_config
+        from agent.agent_init import config_context_length_for_runtime
+        intent = config_context_length_for_runtime(agent, load_config())
+    except Exception:
+        intent = None
+    effective = intent
+    if hasattr(agent, "_effective_lmstudio_context_length"):
+        effective = agent._effective_lmstudio_context_length(intent, lmstudio_load)
+    from agent.agent_init import set_config_context_length
+    set_config_context_length(agent, intent)
+    if hasattr(compressor, "_config_context_length"):
+        compressor._config_context_length = effective
     fb_context_length = get_model_context_length(
         agent.model, base_url=agent.base_url,
         api_key=agent.api_key if isinstance(agent.api_key, str) else "",  # callable (Entra ID) → probes need str
         provider=agent.provider,
-        config_context_length=getattr(agent, "_config_context_length", None),
+        config_context_length=effective,
         custom_providers=getattr(agent, "_custom_providers", None),
     )
     compressor.update_model(  # callable api_key preserved → call_llm

@@ -151,7 +151,6 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None, *, context_chan
     if hasattr(cc, "custom_providers"):
         cc.custom_providers = _custom_providers or None
     _apply_live_context_window(agent, cc, cfg, context_changed=context_changed)
-    _refresh_primary_runtime_budget(agent, cc)
     # threshold: present value wins; absence derives via the agent_init resolution (default + autoraise).
     # resolve_model_threshold returns ``pct`` unchanged when model_thresholds is empty.
     from agent.context_compressor import resolve_model_threshold
@@ -177,6 +176,7 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None, *, context_chan
     )
     # Invalidate the cached trigger so the next preflight re-derives from percent/window, then the cap.
     cc._threshold_tokens = cc._tail_token_budget = None
+    _refresh_primary_runtime_budget(agent, cc, cfg, context_changed=context_changed)
 
 
 def _invalidate_resolved_context(cc: Any) -> None:
@@ -189,10 +189,10 @@ def _lmstudio_verified_context(agent: Any) -> Any:
     """Read-only LM Studio loaded-context probe (never loads a model); None when not LM Studio."""
     if (getattr(agent, "provider", "") or "").strip().lower() != "lmstudio":
         return None
-    from hermes_cli.models_local import probe_lmstudio_loaded_context
-    return probe_lmstudio_loaded_context(
-        api_key=getattr(agent, "api_key", None), base_url=getattr(agent, "base_url", None),
-        model=str(getattr(agent, "model", "") or ""),
+    from agent.context_pin import verified_lmstudio_context_length
+    return verified_lmstudio_context_length(
+        getattr(agent, "api_key", None), getattr(agent, "base_url", None),
+        str(getattr(agent, "model", "") or ""),
     )
 
 
@@ -214,39 +214,35 @@ def _apply_live_context_window(agent: Any, cc: Any, cfg: dict, *, context_change
         # The applicable pin did not change: its effective window and runtime clamp still hold.
         return
     provider = (getattr(agent, "provider", "") or "").strip().lower()
+    if (new_ctx is None and raw_prev is None and provider != "moa"
+            and getattr(cc, "_config_context_length", None) is None):
+        # No applicable pin before or after for THIS route: an unrelated route's pin edit
+        # (e.g. the primary's while a fallback is live) must not disturb this window.
+        return
+    previous = getattr(cc, "_resolved_context_length", None)
     if new_ctx is None:
         # Pin removed (or the provider-pin inputs changed with no applicable pin): drop the
         # intent and force re-inference from metadata — MoA and other metadata-resolved windows
         # must re-read the aggregator's pin even when no explicit pin was ever stored.
         set_config_context_length(agent, None)
-        verified = _lmstudio_verified_context(agent) if provider == "lmstudio" else None
-        if isinstance(verified, int) and verified > 0:
-            cc._config_context_length = verified
-            cc.context_length = verified
-            return
         if provider == "lmstudio":
-            # Verification unavailable: pin removal must not discard the last safe bound.
-            prev_effective = getattr(cc, "_resolved_context_length", None)
-            safe = prev_effective if isinstance(prev_effective, int) and prev_effective > 0 else None
-            cc._config_context_length = safe
-            if safe is None:
+            from agent.context_pin import lmstudio_live_context_window
+            effective = lmstudio_live_context_window(None, _lmstudio_verified_context(agent), previous)
+            cc._config_context_length = effective
+            if effective is None:
                 _invalidate_resolved_context(cc)
+            else:
+                with contextlib.suppress(Exception):
+                    cc.context_length = effective
             return
         _invalidate_resolved_context(cc)
         return
     # Explicit pin present. Both cached copies carry the intent; the effective window may be
     # clamped by a verified LM Studio runtime ceiling.
     set_config_context_length(agent, new_ctx)
-    verified = _lmstudio_verified_context(agent) if provider == "lmstudio" else None
-    if isinstance(verified, int) and verified > 0:
-        effective = min(verified, new_ctx)
-        cc._config_context_length = effective
-        cc.context_length = effective
-        return
     if provider == "lmstudio":
-        # Verification unavailable: permit a decrease, never an unverified increase.
-        prev_effective = getattr(cc, "_resolved_context_length", None)
-        effective = min(new_ctx, prev_effective) if isinstance(prev_effective, int) and prev_effective > 0 else new_ctx
+        from agent.context_pin import lmstudio_live_context_window
+        effective = lmstudio_live_context_window(new_ctx, _lmstudio_verified_context(agent), previous)
         cc._config_context_length = effective
         cc.context_length = effective
         return
@@ -254,24 +250,53 @@ def _apply_live_context_window(agent: Any, cc: Any, cfg: dict, *, context_change
         cc.context_length = new_ctx
 
 
-def _refresh_primary_runtime_budget(agent: Any, cc: Any) -> None:
-    """Keep a primary-route ``_primary_runtime`` snapshot's compressor budget in step with a live
-    context update, or the next turn's restore would put the old window back.
+def _refresh_primary_runtime_budget(agent: Any, cc: Any, cfg: dict, *, context_changed: bool) -> None:
+    """Keep a primary-route ``_primary_runtime`` snapshot's context state in step with live config.
 
-    Reads only already-resolved values: touching ``cc.context_length`` here would trigger a
-    deferred metadata probe inside config sync.
+    On the primary route the live compressor's state is copied, including a deferred/invalidated
+    window (None). While a fallback is active the primary snapshot is updated from configuration
+    against the snapshot's own route identity, never from the fallback compressor; a pending
+    window is resolved on demand at restore, never during config sync.
     """
+    from agent.primary_runtime_snapshot import capture_primary_runtime_context
     rt = getattr(agent, "_primary_runtime", None)
-    if not isinstance(rt, dict) or getattr(agent, "_fallback_activated", False):
+    if not isinstance(rt, dict):
         return
-    if rt.get("model") != getattr(agent, "model", None) or rt.get("provider") != getattr(agent, "provider", None):
+    if capture_primary_runtime_context(agent, cc=cc) is not None:
         return
-    resolved = getattr(cc, "_resolved_context_length", None)
-    if isinstance(resolved, int) and resolved > 0:
-        rt["compressor_context_length"] = resolved
-    threshold = getattr(cc, "_threshold_tokens", None)
-    if isinstance(threshold, int) and threshold > 0:
-        rt["compressor_threshold_tokens"] = threshold
+    if not getattr(agent, "_fallback_activated", False):
+        return
+    from types import SimpleNamespace
+    from agent.agent_init import config_context_length_for_runtime
+    from agent.context_pin import (
+        lmstudio_live_context_window, verified_lmstudio_context_length,
+    )
+    route = SimpleNamespace(
+        model=str(rt.get("model") or ""), provider=str(rt.get("provider") or ""),
+        base_url=str(rt.get("base_url") or ""), api_key=str(rt.get("api_key") or ""),
+    )
+    provider = (route.provider or "").strip().lower()
+    rt["compressor_config_threshold_percent"] = getattr(cc, "_config_threshold_percent", None)
+    if not context_changed:
+        # Compression-only edit: update threshold configuration without probing the window.
+        rt["compressor_threshold_tokens"] = None
+        return
+    new_intent = config_context_length_for_runtime(route, cfg)
+    if new_intent is not None and new_intent == rt.get("config_context_length"):
+        return
+    rt["config_context_length"] = new_intent
+    verified = (
+        verified_lmstudio_context_length(route.api_key, route.base_url, route.model)
+        if provider == "lmstudio" else None
+    )
+    if provider == "lmstudio":
+        effective = lmstudio_live_context_window(new_intent, verified, rt.get("compressor_context_length"))
+        rt["compressor_config_context_length"] = effective
+        rt["compressor_context_length"] = effective
+    else:
+        rt["compressor_config_context_length"] = new_intent
+        rt["compressor_context_length"] = new_intent
+    rt["compressor_threshold_tokens"] = None
 
 
 def _sync_agent_compression_with_config(sid: str, session: dict) -> None:

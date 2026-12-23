@@ -110,5 +110,8 @@ def restore_primary_route_verdicts(agent: Any, rt: dict[str, Any]) -> None:
 
 def primary_runtime_for_restore(agent: Any) -> Any:
     """A copy of ``agent._primary_runtime`` for a ``/model ... --once`` restore, carrying the
-    primary's current verdicts (the live ones when the agent is on its primary right now)."""
-    return _stamp_primary_verdicts(agent, copy.deepcopy(getattr(agent, "_primary_runtime", None)))
+    primary's current verdicts and context state (when the agent is on its primary right now)."""
+    rt = copy.deepcopy(getattr(agent, "_primary_runtime", None))
+    from agent.primary_runtime_snapshot import capture_primary_runtime_context
+    captured = capture_primary_runtime_context(agent, rt=rt) if isinstance(rt, dict) else None
+    return _stamp_primary_verdicts(agent, captured if captured is not None else rt)

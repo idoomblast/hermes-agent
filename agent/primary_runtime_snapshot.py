@@ -13,6 +13,56 @@ from typing import Any
 from agent.custom_entry_pool import SNAPSHOT_OWNER_KEY, runtime_entry_owner
 
 
+def _capture_compressor_context_state(agent, cc) -> dict[str, Any]:
+    """Route-specific context state for a ``_primary_runtime`` snapshot.
+
+    The stock compressor exposes its deferred-resolution state directly: ``_resolved_context_length``
+    is None while a window still requires (re-)resolution and ``_threshold_tokens`` may be None.
+    Reading the resolving properties there would force a metadata probe; plugin context engines keep
+    the numeric property behavior.
+    """
+    if cc is None:
+        return {
+            "config_context_length": getattr(agent, "_config_context_length", None),
+            "compressor_config_context_length": None,
+            "compressor_context_length": 0,
+            "compressor_threshold_tokens": 0,
+            "compressor_config_threshold_percent": None,
+        }
+    if hasattr(cc, "_resolved_context_length") and hasattr(cc, "_threshold_tokens"):
+        window = cc._resolved_context_length
+        threshold = cc._threshold_tokens
+    else:
+        window = cc.context_length
+        threshold = cc.threshold_tokens
+    return {
+        "config_context_length": getattr(agent, "_config_context_length", None),
+        "compressor_config_context_length": getattr(cc, "_config_context_length", None),
+        "compressor_context_length": window,
+        "compressor_threshold_tokens": threshold,
+        "compressor_config_threshold_percent": getattr(cc, "_config_threshold_percent", None),
+    }
+
+
+def capture_primary_runtime_context(agent, *, rt=None, cc=None) -> dict[str, Any] | None:
+    """Copy the live compressor's route-specific context state into a primary snapshot.
+
+    Only when the agent is still on the snapshot's route (model, provider and normalized endpoint,
+    no active fallback): a fallback hop's window must never enter the primary snapshot.
+    """
+    target = rt if isinstance(rt, dict) else getattr(agent, "_primary_runtime", None)
+    if not isinstance(target, dict) or getattr(agent, "_fallback_activated", False):
+        return target if isinstance(rt, dict) else None
+    if target.get("model") != getattr(agent, "model", None) or target.get("provider") != getattr(agent, "provider", None):
+        return target if isinstance(rt, dict) else None
+    from hermes_cli.route_identity import normalize_route_base_url
+    if normalize_route_base_url(target.get("base_url")) != normalize_route_base_url(getattr(agent, "base_url", "")):
+        return target if isinstance(rt, dict) else None
+    cc = cc if cc is not None else getattr(agent, "context_compressor", None)
+    target.update(_capture_compressor_context_state(agent, cc))
+    return target
+
+
 def _snapshot_primary_runtime(agent):
     # Per-turn restoration snapshot: after a fallback, the next turn restores these so the
     # preferred model gets a fresh attempt.
@@ -35,8 +85,7 @@ def _snapshot_primary_runtime(agent):
         "compressor_base_url": getattr(_cc, "base_url", agent.base_url),
         "compressor_api_key": getattr(_cc, "api_key", ""),
         "compressor_provider": getattr(_cc, "provider", agent.provider),
-        "compressor_context_length": _cc.context_length,
-        "compressor_threshold_tokens": _cc.threshold_tokens,
+        **_capture_compressor_context_state(agent, _cc),
     }
     if agent.api_mode == "anthropic_messages":
         agent._primary_runtime.update({
@@ -88,9 +137,8 @@ def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
         "compressor_base_url": getattr(cc, "base_url", agent.base_url),
         "compressor_api_key": getattr(cc, "api_key", ""),
         "compressor_provider": getattr(cc, "provider", agent.provider),
-        "compressor_context_length": cc.context_length if cc else 0,
         "compressor_api_mode": getattr(cc, "api_mode", agent.api_mode),
-        "compressor_threshold_tokens": cc.threshold_tokens if cc else 0,
+        **_capture_compressor_context_state(agent, cc),
     }
     if api_mode == "anthropic_messages":
         rt.update({

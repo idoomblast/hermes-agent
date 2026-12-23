@@ -139,3 +139,88 @@ def configured_context_length_for_runtime(agent, config: dict) -> Optional[int]:
     return get_custom_provider_context_length(
         model=agent.model, base_url=agent.base_url, custom_providers=get_compatible_custom_providers(config)
     )
+
+
+def _positive_context_int(value) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def verified_lmstudio_context_length(api_key, base_url, model) -> Optional[int]:
+    """Read-only LM Studio verification for one route (never loads a model); None when unavailable."""
+    from hermes_cli.models_local import probe_lmstudio_loaded_context
+    try:
+        return _positive_context_int(probe_lmstudio_loaded_context(
+            api_key=api_key if isinstance(api_key, str) else None,
+            base_url=base_url if isinstance(base_url, str) else None,
+            model=str(model or ""),
+        ))
+    except Exception:
+        logger.debug("LM Studio loaded-context verification failed", exc_info=True)
+        return None
+
+
+def lmstudio_live_context_window(intent, verified, previous_effective=None) -> Optional[int]:
+    """Effective window for an LM Studio live/snapshot update (construction policy).
+
+    A verified runtime ceiling always clamps the configured intent. When verification is
+    unavailable a decrease is allowed and an increase refused: a present intent is clamped by the
+    previous safe bound; removing the pin keeps the last safe window (None when none exists).
+    """
+    intent = _positive_context_int(intent)
+    verified = _positive_context_int(verified)
+    previous = _positive_context_int(previous_effective)
+    if verified is not None:
+        return min(verified, intent) if intent is not None else verified
+    if intent is None:
+        return previous
+    return min(intent, previous) if previous is not None else intent
+
+
+def context_reference_ceiling(
+    model: str,
+    *,
+    provider: str = "",
+    base_url: str = "",
+    api_key: str = "",
+    config_context_length: int | None = None,
+    custom_providers: list | None = None,
+    effective_context_length: int | None = None,
+) -> int | None:
+    """Effective context ceiling for reference admission on one route.
+
+    A known live effective window wins. LM Studio is verified read-only against the route's own
+    endpoint; unavailable verification never treats the configured pin, advertised metadata or
+    generic defaults as evidence of loaded capacity -- the last-safe window (if any) bounds a
+    decrease, else the capacity is unknown (None). Ordinary providers resolve metadata as usual.
+    """
+    effective = _positive_context_int(effective_context_length)
+    pin = _positive_context_int(config_context_length)
+    if (provider or "").strip().lower() == "lmstudio":
+        if effective is not None:
+            return min(effective, pin) if pin is not None else effective
+        verified = verified_lmstudio_context_length(api_key, base_url, model)
+        if verified is None:
+            return None
+        return min(verified, pin) if pin is not None else verified
+    if effective is not None:
+        return effective
+    from agent.model_metadata import get_model_context_length
+    return get_model_context_length(
+        model, base_url=base_url, api_key=api_key, provider=provider,
+        config_context_length=pin, custom_providers=custom_providers,
+    )
+
+
+def primary_runtime_reference_ceiling(rt: dict | None, custom_providers: list | None = None) -> Optional[int]:
+    """Saved primary route's effective ceiling; resolves a pending snapshot window on demand."""
+    if not isinstance(rt, dict):
+        return None
+    return context_reference_ceiling(
+        str(rt.get("compressor_model") or ""),
+        provider=str(rt.get("compressor_provider") or ""),
+        base_url=str(rt.get("compressor_base_url") or ""),
+        api_key=str(rt.get("compressor_api_key") or ""),
+        config_context_length=rt.get("config_context_length"),
+        custom_providers=custom_providers,
+        effective_context_length=rt.get("compressor_context_length"),
+    )

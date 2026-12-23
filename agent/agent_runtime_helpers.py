@@ -1624,15 +1624,25 @@ def _snapshot_switch_state(agent) -> dict[str, Any]:
     snapshot = {name: getattr(agent, name, _MISSING) for name in _SWITCH_SNAPSHOT_FIELDS}
     # Shallow-copy the dict so mutating the live one doesn't poison the rollback target.
     snapshot["_client_kwargs"] = dict(getattr(agent, "_client_kwargs", {}) or {})
+    compressor = getattr(agent, "context_compressor", None)
+    if compressor is not None:
+        snapshot["_compressor_config_context_length"] = getattr(compressor, "_config_context_length", _MISSING)
     return snapshot
 
 
 def _restore_switch_snapshot(agent, snapshot: dict[str, Any]) -> None:
     for name, value in snapshot.items():
+        if name == "_compressor_config_context_length":
+            continue
         if value is _MISSING:
             continue  # attribute did not exist before the swap; don't fabricate it
         with contextlib.suppress(Exception):
             setattr(agent, name, value)
+    compressor_pin = snapshot.get("_compressor_config_context_length", _MISSING)
+    compressor = getattr(agent, "context_compressor", None)
+    if compressor is not None and compressor_pin is not _MISSING:
+        with contextlib.suppress(Exception):
+            compressor._config_context_length = compressor_pin
 
 
 def _resolve_switch_destination(agent, new_model, new_provider, base_url, api_mode, capabilities, old_norm, new_norm):
@@ -1824,6 +1834,10 @@ def _resolve_switch_context_length(agent, snapshot):
     effective = intent
     if hasattr(agent, "_effective_lmstudio_context_length"):
         effective = agent._effective_lmstudio_context_length(intent, runtime_len)
+    compressor = getattr(agent, "context_compressor", None)
+    if compressor is not None and hasattr(compressor, "_config_context_length"):
+        # The resolver pin is the EFFECTIVE (clamped) window, distinct from agent intent.
+        compressor._config_context_length = effective
     return custom_providers, effective
 
 

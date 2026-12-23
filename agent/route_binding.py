@@ -90,7 +90,9 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
             api_mode = _fallback_api_mode_resolved(agent, provider, model, base_url)
 
     from agent.route_verdicts import reset_route_verdicts, save_primary_route_verdicts
+    from agent.primary_runtime_snapshot import capture_primary_runtime_context
     save_primary_route_verdicts(agent)  # before the swap: stamped with the endpoint that earned them
+    capture_primary_runtime_context(agent)  # before the swap: the primary's live context state
     old_model, old_provider, old_base_url = agent.model, agent.provider, agent.base_url
     pre_swap = None if getattr(agent, "_fallback_activated", False) else _capture_pre_swap_route(agent)
     # Remember an explicitly configured key so the pre-request Anthropic refresh does not replace it.
@@ -130,8 +132,8 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
 
     agent._use_prompt_caching, agent._use_native_cache_layout = agent._anthropic_prompt_cache_policy(
         provider=provider, base_url=base_url, api_mode=api_mode, model=model)
-    agent._ensure_lmstudio_runtime_loaded()  # LM Studio: preload before probing context length
-    _update_fallback_context_compressor(agent)
+    lmstudio_load = agent._ensure_lmstudio_runtime_loaded()  # LM Studio: preload before probing context length
+    _update_fallback_context_compressor(agent, lmstudio_load)
     _reresolve_fallback_reasoning_config(agent)
     _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url)
     if commit_pool_choice and choice is not None:
@@ -175,6 +177,37 @@ def _undo_failed_install(agent: Any, pre_swap: dict[str, Any]) -> None:
         setattr(agent, name, value)
 
 
+def _restore_compressor_context_state(agent: Any, rt: dict[str, Any], cc: Any) -> int:
+    """Restore the snapshot's context intent/resolver pin/threshold config; return the window.
+
+    A ``None`` window is a snapshot that still requires (re-)resolution: resolve it here, at
+    actual restoration, from the restored route and its saved resolver pin (never during
+    compression sync).
+    """
+    if "config_context_length" in rt:
+        agent._config_context_length = rt["config_context_length"]
+    if "compressor_config_context_length" in rt:
+        cc._config_context_length = rt["compressor_config_context_length"]
+    if "compressor_config_threshold_percent" in rt:
+        cc._config_threshold_percent = cc._configured_threshold_percent = rt["compressor_config_threshold_percent"]
+    window = rt.get("compressor_context_length")
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        return window
+    from agent.model_metadata import get_model_context_length
+    try:
+        from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
+        custom_providers = get_compatible_custom_providers(load_config_readonly())
+    except Exception:
+        custom_providers = getattr(agent, "_custom_providers", None)
+    return get_model_context_length(
+        str(rt.get("compressor_model") or ""), base_url=str(rt.get("compressor_base_url") or ""),
+        api_key=rt.get("compressor_api_key") if isinstance(rt.get("compressor_api_key"), str) else "",
+        provider=str(rt.get("compressor_provider") or ""),
+        config_context_length=getattr(cc, "_config_context_length", None),
+        custom_providers=custom_providers,
+    )
+
+
 def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
     """Put ``agent`` on the runtime recorded in ``rt`` (a ``_primary_runtime``-shaped snapshot):
     identity, client, caching flags, compressor, reasoning and prompt identity. Credential pool
@@ -197,11 +230,15 @@ def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
         agent._use_prompt_caching = False
         agent._use_native_cache_layout = False
     _rebuild_primary_client(agent, rt, reason="restore_primary")
-    agent.context_compressor.update_model(
-        model=rt["compressor_model"], context_length=rt["compressor_context_length"],
+    compressor = agent.context_compressor
+    window = _restore_compressor_context_state(agent, rt, compressor)
+    compressor.update_model(
+        model=rt["compressor_model"], context_length=window,
         base_url=rt["compressor_base_url"], api_key=rt["compressor_api_key"],
         provider=rt["compressor_provider"], api_mode=rt.get("compressor_api_mode", ""),
     )
+    from agent.primary_runtime_snapshot import _capture_compressor_context_state
+    rt.update(_capture_compressor_context_state(agent, compressor))
     # Same rule as fallback activation: refresh an existing verdict only; never-probed sessions stay lazy.
     if getattr(agent, "_compression_feasibility_checked", False) is True:
         from agent.conversation_compression_feasibility import revalidate_compression_feasibility

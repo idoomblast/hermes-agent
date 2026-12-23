@@ -215,6 +215,16 @@ it('closes a steer pane (and its draft) when the owner session changes', async (
     await delay(200)
     expect(mounted.output).not.toContain('Steer alpha')
     expect(request).not.toHaveBeenCalledWith('subagent.steer', expect.objectContaining({ subagent_id: 'alpha' }))
+
+    // Returning to the original owner must not resurrect the closed pane or its draft.
+    mounted.clear()
+    applyAgentSnapshot('other', { subagents: [], delegations: [] })
+    applyAgentSnapshot('owner', { subagents: [snapRow('alpha', 'alpha-goal')], delegations: [] })
+    patchUiState({ sid: 'owner' })
+    await delay(300)
+    expect(mounted.output).toContain('alpha-goal')
+    expect(mounted.output).not.toContain('Steer alpha')
+    expect(mounted.output).not.toContain('draft-for-alpha')
   } finally {
     mounted.view.unmount()
     mounted.view.cleanup()

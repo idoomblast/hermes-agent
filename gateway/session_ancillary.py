@@ -331,9 +331,13 @@ async def read(connection, ref, params, *, kind):
             # I/O under it: persistence.core.io_guard): ``approval.pending`` takes that lock on the loop.
             target = physical_target(authority, ref)
             if kind == 'tail':
-                # Transcript file I/O runs AFTER releasing live.event_stream.lock so streamed tokens never stall on disk.
+                # Read-only like the roster: a background child keeps its tail when its parent agent is
+                # evicted/rebuilt. The file read still runs AFTER releasing live.event_stream.lock so
+                # streamed tokens never stall on disk.
+                stored = _compression_lineage(getattr(authority, 'persistence', None), target)
                 path = locked_projection(
-                    authority, live, ref, partial(_project_tail_path, authority, ref, params['subagent_id'], target))
+                    authority, live, ref,
+                    partial(_project_tail_path, authority, ref, params['subagent_id'], target, stored))
                 return _read_tail_file(params['subagent_id'], path)
             lineage = _process_lineage(authority, ref, live) if kind == 'processes' else frozenset()
             stored = _compression_lineage(getattr(authority, 'persistence', None), target) if kind == 'subagents' else None
@@ -362,9 +366,9 @@ def locked_projection(authority, live, ref, project, *, lock=True):
         return _while_live(authority, live, ref, project)
 
 
-def _project_tail_path(authority, ref, subagent_id, target=None):
+def _project_tail_path(authority, ref, subagent_id, target=None, stored=None):
     _require_current_route(authority, ref, target=target)
-    _, records = _owner_objects(authority, ref)
+    _, records = _owner_objects(authority, ref, include_fallback_evicted=True, stored=stored)
     return _subagent_tail_path(records, subagent_id)
 
 
@@ -713,7 +717,8 @@ def _owned_by_lineage(record, target_sids, expected_db):
     child whose durable owner id is in this session's compression lineage, written to the same
     profile's store. Without it every cached-agent rebuild (``/reasoning``, ``/model``, a
     policy refresh, idle eviction) hid still-running children from the dock while the status bar
-    kept counting them. Control and tail stay pinned to the resident parent."""
+    kept counting them. Control (steer/interrupt) stays pinned to the resident parent; the
+    read-only tail uses this same roster rule so a background child stays inspectable."""
     if not target_sids or record.get('owner_agent_session_id') not in target_sids:
         return False
     from persistence_assembly import store_home_key

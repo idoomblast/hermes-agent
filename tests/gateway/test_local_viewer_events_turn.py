@@ -659,7 +659,8 @@ def test_subagent_roster_survives_a_parent_rebuild():
     _register_subagent({'subagent_id': 'other-conv', 'agent': other_conv, 'owner_agent_session_id': 'conv-2'})
     try:
         assert [r['subagent_id'] for r in subagent_records(rebuilt)] == ['live-child']
-        # Read-only projection only: the control/tail path (no lineage) still sees nothing for the new parent.
+        # The roster projection follows the conversation; the control path (no lineage) still sees
+        # nothing for the new parent. Read-only tail uses the roster rule (test_subagent_tail_lineage).
         assert subagent_records(rebuilt, include_fallback_evicted=False) == []
     finally:
         for sid in ('live-child', 'other-profile', 'other-conv'):

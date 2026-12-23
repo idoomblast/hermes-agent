@@ -210,13 +210,9 @@ it('closes a steer pane (and its draft) when the owner session changes', async (
     expect(mounted.output).not.toContain('draft-for-alpha')
     expect(mounted.output).toContain('gamma-goal')
 
-    // An immediate steer keypress goes to the visible list, never to alpha.
-    mounted.stdin.write('e')
-    await delay(200)
-    expect(mounted.output).not.toContain('Steer alpha')
-    expect(request).not.toHaveBeenCalledWith('subagent.steer', expect.objectContaining({ subagent_id: 'alpha' }))
-
-    // Returning to the original owner must not resurrect the closed pane or its draft.
+    // Returning to the original owner must not resurrect the closed pane or its
+    // draft. This runs BEFORE any keypress: a fresh `e` would overwrite the pin
+    // and hide a pane that only the owner-change teardown actually closes.
     mounted.clear()
     applyAgentSnapshot('other', { subagents: [], delegations: [] })
     applyAgentSnapshot('owner', { subagents: [snapRow('alpha', 'alpha-goal')], delegations: [] })
@@ -225,6 +221,17 @@ it('closes a steer pane (and its draft) when the owner session changes', async (
     expect(mounted.output).toContain('alpha-goal')
     expect(mounted.output).not.toContain('Steer alpha')
     expect(mounted.output).not.toContain('draft-for-alpha')
+
+    // An immediate steer keypress on the new owner opens its own row's pane only.
+    applyAgentSnapshot('owner', { subagents: [snapRow('alpha', 'alpha-goal')], delegations: [] })
+    applyAgentSnapshot('other', { subagents: [snapRow('gamma', 'gamma-goal')], delegations: [] })
+    patchUiState({ sid: 'other' })
+    await delay(300)
+    mounted.clear()
+    mounted.stdin.write('e')
+    await vi.waitFor(() => expect(mounted.output).toContain('Steer gamma'), { timeout: 3000 })
+    expect(mounted.output).not.toContain('Steer alpha')
+    expect(request).not.toHaveBeenCalledWith('subagent.steer', expect.objectContaining({ subagent_id: 'alpha' }))
   } finally {
     mounted.view.unmount()
     mounted.view.cleanup()

@@ -850,7 +850,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       }, 2500)
       return () => clearTimeout(timer)
     }
-  }, [historyIndex, liveSubagents.length, effectiveMode])
+  }, [historyIndex, liveSubagents.length, effectiveMode, sid])
 
   useEffect(() => {
     // Reset detail scroll on navigation so the top of the new node shows.

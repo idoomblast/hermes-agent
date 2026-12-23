@@ -237,3 +237,42 @@ it('closes a steer pane (and its draft) when the owner session changes', async (
     mounted.view.cleanup()
   }
 })
+
+it('cancels a pending replay-grace timer when the owner session changes', async () => {
+  patchUiState({ sid: 'owner' })
+  $spawnHistory.set([
+    {
+      finishedAt: 2,
+      id: 'snap-1',
+      label: 'previous',
+      sessionId: 'owner',
+      startedAt: 1,
+      subagents: [progress('archived', 'archived-goal')]
+    }
+  ])
+  applyAgentSnapshot('owner', { subagents: [snapRow('alpha', 'alpha-goal')], delegations: [] })
+  const mounted = mountOverlay(vi.fn(async () => ({})))
+  try {
+    await delay(120)
+    mounted.clear()
+    // Live roster empties: the 2.5s grace timer is armed.
+    applyAgentSnapshot('owner', { subagents: [], delegations: [] })
+    await delay(200)
+    expect(mounted.output).not.toContain('archived-goal')
+
+    // The owner switches while the timer is pending. Roster length, history
+    // index and mode are identical, so without sid in the effect deps the old
+    // timer survives and fires into the new owner's view.
+    applyAgentSnapshot('other', { subagents: [], delegations: [] })
+    patchUiState({ sid: 'other' })
+    await delay(2700)
+
+    // The new owner legitimately sees its own archived replay (no live roster),
+    // but the old owner's pending timer must not fire a "turn finished" flash
+    // or advance historyIndex in this view.
+    expect(mounted.output).not.toContain('turn finished')
+  } finally {
+    mounted.view.unmount()
+    mounted.view.cleanup()
+  }
+})

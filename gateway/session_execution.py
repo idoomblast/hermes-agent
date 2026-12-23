@@ -66,6 +66,40 @@ class GatewaySessionAgentMixin:
         reused: bool = False
         evicted: Any = None  # agent evicted under the lock; released off-lock on a daemon thread
 
+    @staticmethod
+    def _refresh_live_context_pins(cache_keys: dict) -> dict:
+        """Overlay the owning profile's CURRENT context-window pins onto the frozen cache keys.
+
+        ``ctx.user_config`` for an ordinary local session is the frozen launch policy; the pins
+        baked into the compressor at construction come from the profile's current config.yaml,
+        so a pin edit made after the session was created would never change the cache signature
+        and the cached agent would keep the old window. Only these two keys are refreshed — the
+        launch route, toolsets and every other cache-busting contribution stay frozen, and a
+        bypass session (safe_mode / ignore_user_config) never reads the profile.
+        """
+        from gateway.session_policy import active_policy
+        policy = active_policy()
+        if policy is None or policy.ignore_user_config or policy.source not in ("cli", "tui", "gui"):
+            return cache_keys
+        try:
+            from hermes_cli.config import DEFAULT_CONFIG, load_config_readonly
+            live = load_config_readonly()
+        except Exception:
+            return cache_keys
+        if not isinstance(live, dict):
+            return cache_keys
+        from gateway.run_agent_cache import _custom_provider_context_pins
+        out = dict(cache_keys)
+        out["model.context_length"] = cfg_get(
+            live, "model", "context_length", default=cfg_get(DEFAULT_CONFIG, "model", "context_length")
+        )
+        pins = _custom_provider_context_pins(live)
+        if pins:
+            out["custom_providers.context_lengths"] = pins
+        else:
+            out.pop("custom_providers.context_lengths", None)
+        return out
+
     def _skip_context_files(self, platform_key) -> bool:
         """gateway.platforms.<plat>.skip_context_files: messaging platforms may opt out of
         filesystem-heavy context-file discovery (SOUL.md, AGENTS.md, .cursorrules)."""
@@ -236,6 +270,12 @@ class GatewaySessionAgentMixin:
         # built into the agent, so turning it on/off or another device attaching rebuilds it.
         device = turn_device(self)
         cache_keys = runner._extract_cache_busting_config(ctx.user_config)
+        # Context-window pins are live operational settings, not launch choices: a session's
+        # frozen launch policy must not hide a config.yaml edit made after the session was
+        # created (construction reads the owning profile's CURRENT config). Refresh ONLY the
+        # two context keys from the live profile for ordinary local sessions; every other
+        # cache-key contribution — and the launch route/toolsets — stays frozen.
+        cache_keys = self._refresh_live_context_pins(cache_keys)
         if device:
             cache_keys = {**cache_keys, "user_device.fingerprint": device_fingerprint(device)}
         sig = runner._agent_config_signature(

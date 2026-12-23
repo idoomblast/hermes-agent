@@ -185,3 +185,38 @@ it('clears the replay grace when the live roster recovers before the timer fires
     mounted.view.cleanup()
   }
 })
+
+it('closes a steer pane (and its draft) when the owner session changes', async () => {
+  patchUiState({ sid: 'owner' })
+  const request = vi.fn(async () => ({}))
+  applyAgentSnapshot('owner', { subagents: [snapRow('alpha', 'alpha-goal')], delegations: [] })
+  const mounted = mountOverlay(request)
+  try {
+    await delay(120)
+    mounted.stdin.write('e')
+    await vi.waitFor(() => expect(mounted.output).toContain('Steer alpha'), { timeout: 3000 })
+    mounted.stdin.write('draft-for-alpha')
+    await vi.waitFor(() => expect(mounted.output).toContain('draft-for-alpha'), { timeout: 3000 })
+
+    mounted.clear()
+    // Session switch: the new owner has its own live subagent. The pane, its
+    // pin and the draft must not survive into the new owner.
+    applyAgentSnapshot('owner', { subagents: [], delegations: [] })
+    applyAgentSnapshot('other', { subagents: [snapRow('gamma', 'gamma-goal')], delegations: [] })
+    patchUiState({ sid: 'other' })
+    await delay(300)
+
+    expect(mounted.output).not.toContain('Steer alpha')
+    expect(mounted.output).not.toContain('draft-for-alpha')
+    expect(mounted.output).toContain('gamma-goal')
+
+    // An immediate steer keypress goes to the visible list, never to alpha.
+    mounted.stdin.write('e')
+    await delay(200)
+    expect(mounted.output).not.toContain('Steer alpha')
+    expect(request).not.toHaveBeenCalledWith('subagent.steer', expect.objectContaining({ subagent_id: 'alpha' }))
+  } finally {
+    mounted.view.unmount()
+    mounted.view.cleanup()
+  }
+})

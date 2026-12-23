@@ -575,3 +575,204 @@ def test_live_sync_applies_entry_level_provider_pin(monkeypatch):
     _sync_with_cfg(monkeypatch, session, cfg)
     assert compressor._config_context_length == 50_000
     assert compressor.context_length == 50_000
+
+
+def _write_config(home, payload):
+    import os
+    from ruamel.yaml import YAML as _YAML
+
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "config.yaml"), "w", encoding="utf-8") as handle:
+        _YAML().dump(payload, handle)
+
+
+def _moa_payload(pin, *, model_pin=None):
+    payload = {
+        "moa": {
+            "default_preset": "p",
+            "presets": {
+                "p": {
+                    "enabled": True,
+                    "reference_models": [{"provider": "openrouter", "model": "openai/gpt-5.5"}],
+                    "aggregator": {"provider": "custom:example", "model": "example-model"},
+                }
+            },
+        },
+        "providers": {
+            "example": {
+                "api": "http://127.0.0.1:1/v1",
+                "default_model": "example-model",
+                "models": {"example-model": {"context_length": pin}} if pin is not None else {},
+            }
+        },
+        "model": {"default": "p", "provider": "moa"},
+        "compression": {},
+    }
+    if model_pin is not None:
+        payload["model"]["context_length"] = model_pin
+    return payload
+
+
+def _moa_session(payload):
+    from hermes_cli.config import get_compatible_custom_providers
+
+    compressor = ContextCompressor(
+        model="p",
+        base_url="http://127.0.0.1/v1",
+        provider="moa",
+        custom_providers=get_compatible_custom_providers(payload),
+        quiet_mode=True,
+    )
+    agent = SimpleNamespace(
+        model="p",
+        provider="moa",
+        base_url="http://127.0.0.1/v1",
+        context_compressor=compressor,
+        compression_enabled=True,
+        compression_idle_compact_after_seconds=0,
+        codex_responses_native_compaction=False,
+        codex_responses_compact_threshold=200_000,
+    )
+    return {"agent": agent, "session_key": "session-moa"}, compressor
+
+
+def test_unpinned_moa_window_follows_a_changed_aggregator_pin(monkeypatch, tmp_path):
+    """No explicit pin was ever stored, yet the window comes from the aggregator's provider pin:
+    editing or removing it must re-resolve the live compressor instead of keeping the old window."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("agent.model_metadata._resolve_endpoint_context_length", lambda *a, **k: None)
+
+    initial = _moa_payload(600_000)
+    _write_config(tmp_path, initial)
+    session, compressor = _moa_session(initial)
+    agent = session["agent"]
+    assert compressor.context_length == 600_000
+    _sync_with_cfg(monkeypatch, session, initial)
+    assert compressor.context_length == 600_000
+
+    edited = _moa_payload(262_144)
+    _write_config(tmp_path, edited)
+    _sync_with_cfg(monkeypatch, session, edited)
+
+    assert agent._config_context_length is None
+    assert compressor.context_length == 262_144
+    fresh_payload = _moa_payload(262_144)
+    _, fresh = _moa_session(fresh_payload)
+    assert compressor.threshold_tokens == fresh.threshold_tokens
+    assert compressor.threshold_percent == fresh.threshold_percent
+    assert compressor._config_context_length is None
+
+    # Removing the pin altogether falls back to metadata resolution.
+    monkeypatch.setattr("agent.context_compressor.get_model_context_length", lambda *a, **k: 999_000)
+    removed = _moa_payload(None)
+    _write_config(tmp_path, removed)
+    _sync_with_cfg(monkeypatch, session, removed)
+    assert compressor.context_length == 999_000
+
+
+def test_compression_only_edit_does_not_re_resolve_the_window(monkeypatch, tmp_path):
+    """A compression-only edit must keep the resolved window untouched (no metadata re-probe)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("agent.model_metadata._resolve_endpoint_context_length", lambda *a, **k: None)
+    initial = _moa_payload(600_000)
+    _write_config(tmp_path, initial)
+    session, compressor = _moa_session(initial)
+    _sync_with_cfg(monkeypatch, session, initial)
+    compressor._resolved_context_length = 777_777
+
+    edited = _moa_payload(600_000)
+    edited["compression"] = {"threshold": 0.42}
+    _write_config(tmp_path, edited)
+    _sync_with_cfg(monkeypatch, session, edited)
+
+    assert compressor._resolved_context_length == 777_777
+
+
+def _lmstudio_session(*, pin=None, effective=None):
+    from hermes_cli.models_local import LMStudioLoadResult
+
+    compressor = ContextCompressor(
+        model="qwen-local",
+        base_url="http://127.0.0.1:1234/v1",
+        provider="lmstudio",
+        config_context_length=effective,
+        quiet_mode=True,
+    )
+    compressor._config_context_length = effective
+    if effective is not None:
+        compressor.context_length = effective
+    agent = SimpleNamespace(
+        model="qwen-local",
+        provider="lmstudio",
+        base_url="http://127.0.0.1:1234/v1",
+        api_key="",
+        context_compressor=compressor,
+        compression_enabled=True,
+        compression_idle_compact_after_seconds=0,
+        codex_responses_native_compaction=False,
+        codex_responses_compact_threshold=200_000,
+        _config_context_length=pin,
+    )
+    return {"agent": agent, "session_key": "session-lmstudio"}, compressor, LMStudioLoadResult
+
+
+def _lmstudio_cfg(pin):
+    return {
+        "model": {"default": "qwen-local", "provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1",
+                  **({"context_length": pin} if pin is not None else {})},
+        "compression": {},
+    }
+
+
+@pytest.mark.parametrize(
+    ("pin", "verified", "expected"),
+    [(131_072, 65_536, 65_536), (32_768, 65_536, 32_768), (49_152, 65_536, 49_152)],
+)
+def test_lmstudio_live_pin_is_clamped_by_the_verified_loaded_window(monkeypatch, tmp_path, pin, verified, expected):
+    """Construction clamps the window to min(verified runtime, explicit pin); live sync must too,
+    without ever issuing a model load."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    session, compressor, _ = _lmstudio_session(effective=65_536)
+    agent = session["agent"]
+    monkeypatch.setattr(
+        "hermes_cli.models_local.probe_lmstudio_loaded_context",
+        lambda **kwargs: verified,
+    )
+    calls = []
+    monkeypatch.setattr(
+        "hermes_cli.models_local.ensure_lmstudio_model_loaded",
+        lambda *a, **k: calls.append(a) or verified,
+    )
+
+    _sync_with_cfg(monkeypatch, session, _lmstudio_cfg(pin))
+
+    assert compressor.context_length == expected
+    assert compressor._config_context_length == expected
+    assert agent._config_context_length == pin
+    assert calls == []
+    # A deferred re-resolution must still honor the clamped effective ceiling.
+    compressor._resolved_context_length = None
+    assert compressor.context_length == expected
+
+
+def test_lmstudio_pin_removal_keeps_the_verified_window(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    session, compressor, _ = _lmstudio_session(pin=131_072, effective=65_536)
+    monkeypatch.setattr("hermes_cli.models_local.probe_lmstudio_loaded_context", lambda **kwargs: 65_536)
+
+    _sync_with_cfg(monkeypatch, session, _lmstudio_cfg(None))
+
+    assert session["agent"]._config_context_length is None
+    assert compressor.context_length == 65_536
+
+
+def test_lmstudio_unverifiable_probe_permits_a_decrease_but_not_an_increase(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    session, compressor, _ = _lmstudio_session(pin=131_072, effective=65_536)
+    monkeypatch.setattr("hermes_cli.models_local.probe_lmstudio_loaded_context", lambda **kwargs: None)
+
+    _sync_with_cfg(monkeypatch, session, _lmstudio_cfg(32_768))
+    assert compressor.context_length == 32_768
+
+    _sync_with_cfg(monkeypatch, session, _lmstudio_cfg(131_072))
+    assert compressor.context_length == 32_768

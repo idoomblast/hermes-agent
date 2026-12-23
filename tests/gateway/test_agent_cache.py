@@ -71,6 +71,56 @@ def test_cached_desktop_agent_adopts_native_settings_without_rebuilding(tmp_path
     assert after_edit("compression: [") is None  # A torn write must not undo the opt-out.
 
 
+def test_frozen_launch_policy_adopts_edited_context_pins_in_the_cache_signature(tmp_path, monkeypatch):
+    """An ordinary TUI session keeps its launch policy frozen, but the context window is a live
+    setting: a pin edit must bust the cached agent so the next turn rebuilds against the new window."""
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.session_policy import build_policy, policy_scope
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "model:\n  default: my-model\n  provider: custom\n  context_length: 100000\n",
+        encoding="utf-8",
+    )
+    frozen = {"model": {"default": "my-model", "provider": "custom", "context_length": 100_000}}
+    policy = build_policy({"source": "tui", "cwd": str(tmp_path)}, frozen)
+    runner = _make_runner()
+    runner._refresh_fallback_model = lambda: None
+    runner._idle_compact_after_for_source = lambda *_: 0
+    ctx = SimpleNamespace(session_key="tui", session_id="chat", source=None, _interrupt_depth=0,
+                          user_config=frozen, enabled_toolsets=[], interim_assistant_messages_enabled=None,
+                          disabled_toolsets=[])
+    turn = TurnRunner(runner, ctx)
+    runtime = {"api_mode": "chat_completions", "provider": "custom", "base_url": "https://x.example/v1", "api_key": "k"}
+    route = {"model": "my-model", "runtime": runtime}
+
+    built = []
+
+    def _fresh(*_args, **_kwargs):
+        built.append(SimpleNamespace(model="my-model", **runtime))
+        return built[-1]
+
+    with patch.object(turn, "_build_fresh_agent", side_effect=_fresh):
+        with policy_scope(policy, home=tmp_path):
+            first, reused = turn._resolve_turn_agent(route, "tui", "", 10, None, {})
+        assert not reused
+
+        path.write_text(
+            "model:\n  default: my-model\n  provider: custom\n  context_length: 200000\n",
+            encoding="utf-8",
+        )
+        with policy_scope(policy, home=tmp_path):
+            second, reused = turn._resolve_turn_agent(route, "tui", "", 10, None, {})
+        assert not reused
+        assert second is not first
+
+        # An unchanged config still reuses the cached agent.
+        with policy_scope(policy, home=tmp_path):
+            third, reused = turn._resolve_turn_agent(route, "tui", "", 10, None, {})
+        assert reused and third is second
+
+
 class TestAgentConfigSignature:
     """Config signature produces stable, distinct keys."""
 

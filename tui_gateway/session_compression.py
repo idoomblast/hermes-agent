@@ -165,10 +165,13 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None, *, context_chan
     base = cc._base_threshold_percent = resolve_model_threshold(
         getattr(agent, "model", "") or "", cc.model_thresholds, pct, getattr(agent, "provider", "") or "",
     )
-    try:
-        cc.threshold_percent = cc._effective_threshold_percent(cc.context_length, base)
-    except Exception:
-        cc.threshold_percent = pct
+    # The small-context floor is applied the moment the window is known: on an already
+    # resolved window here, otherwise inside the deferred resolution (never by resolving
+    # an invalidated window during config sync).
+    resolved = getattr(cc, "_resolved_context_length", None)
+    cc.threshold_percent = (
+        cc._effective_threshold_percent(resolved, base) if isinstance(resolved, int) and resolved > 0 else base
+    )
     cc.threshold_tokens_cap = cc._coerce_threshold_tokens_cap(
         compression.get("threshold_tokens", _default_threshold_tokens_cap())
     )

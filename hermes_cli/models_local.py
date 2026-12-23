@@ -491,6 +491,25 @@ def _lmstudio_loaded_context(entry: Optional[dict]) -> Optional[int]:
     return None
 
 
+def probe_lmstudio_loaded_context(
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model: str = "",
+    timeout: float = 10.0,
+) -> Optional[int]:
+    """Read-only probe of the context window LM Studio currently has loaded for ``model``.
+
+    Never issues a management load: returns None when the model is not loaded, the server is
+    unreachable, or the payload is malformed.
+    """
+    if not str(model or "").strip():
+        return None
+    raw_models = _lmstudio_raw_models_or_none(api_key, base_url, timeout)
+    if raw_models is None:
+        return None
+    return _lmstudio_loaded_context(_lmstudio_entry_for(raw_models, model))
+
+
 def ensure_lmstudio_model_loaded(
     model: str,
     base_url: Optional[str],

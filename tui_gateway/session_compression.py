@@ -5,6 +5,7 @@ onto server.py's globals (method_ctx.bind_module) and reference them bare."""
 from __future__ import annotations
 
 import contextlib
+from typing import Any
 
 from .method_ctx import bind_module
 
@@ -85,7 +86,13 @@ _COMPRESSION_INT_KEYS = (
 )
 
 
-def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
+def _tui_compression_context_part(signature: tuple) -> tuple:
+    """The context-window inputs of a compression signature (pins only)."""
+    context_keys = ("model.context_length", "custom_providers.context_lengths")
+    return tuple((k, v) for k, v in signature if k in context_keys)
+
+
+def _apply_live_compression_config(agent: Any, cfg: dict | None, *, context_changed: bool = True) -> None:
     """Update a live session's compressor in place from config.yaml. Every adopted key has UNSET semantics:
     a removed key restores the normalized default (or model-derived value) through the construction
     path's own derivation — acting only on PRESENT keys would leave stale values active forever.
@@ -129,6 +136,22 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
     cc.model_thresholds = {
         str(k): float(v) for k, v in raw_thresholds.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
     } if isinstance(raw_thresholds, dict) else {}
+    # Same scoping rule as construction and the switch path: the pin describes the configured default
+    # route, so a session that /model-switched elsewhere must not have it re-applied on a config save
+    # (None = absent, invalid, or scoped out). Construction also resolves a route-matching
+    # custom_providers pin; the live path gets the fresh table before both lookups. Refresh the table
+    # BEFORE the window is resolved: the deferred resolver reads it.
+    from hermes_cli.config import get_compatible_custom_providers
+    try:
+        _custom_providers = get_compatible_custom_providers(cfg)
+    except Exception:
+        _raw_cp = cfg.get("custom_providers")
+        _custom_providers = _raw_cp if isinstance(_raw_cp, list) else []
+    agent._custom_providers = _custom_providers
+    if hasattr(cc, "custom_providers"):
+        cc.custom_providers = _custom_providers or None
+    _apply_live_context_window(agent, cc, cfg, context_changed=context_changed)
+    _refresh_primary_runtime_budget(agent, cc)
     # threshold: present value wins; absence derives via the agent_init resolution (default + autoraise).
     # resolve_model_threshold returns ``pct`` unchanged when model_thresholds is empty.
     from agent.context_compressor import resolve_model_threshold
@@ -146,37 +169,106 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
         cc.threshold_percent = cc._effective_threshold_percent(cc.context_length, base)
     except Exception:
         cc.threshold_percent = pct
-    # Same scoping rule as construction and the switch path: the pin describes the configured default
-    # route, so a session that /model-switched elsewhere must not have it re-applied on a config save
-    # (None = absent, invalid, or scoped out). Construction also resolves a route-matching
-    # custom_providers pin; the live path gets the fresh table before both lookups.
-    from hermes_cli.config import get_compatible_custom_providers
-    try:
-        _custom_providers = get_compatible_custom_providers(cfg)
-    except Exception:
-        _raw_cp = cfg.get("custom_providers")
-        _custom_providers = _raw_cp if isinstance(_raw_cp, list) else []
-    agent._custom_providers = _custom_providers
-    if hasattr(cc, "custom_providers"):
-        cc.custom_providers = _custom_providers or None
-    new_ctx = config_context_length_for_runtime(agent, cfg)
-    if new_ctx is not None:
-        # Both cached copies: the compressor's (its own re-resolution) and the agent's
-        # (switch/fallback + every display surface). Writing one left the other stale, so the
-        # session showed a pinned ceiling while compressing against a different window (#116467).
-        set_config_context_length(agent, new_ctx)
-        with contextlib.suppress(Exception):
-            cc.context_length = new_ctx
-    elif getattr(cc, "_config_context_length", None) is not None:
-        # model.context_length removed: drop the override and force re-inference from model metadata on
-        # next access (construction's deferred resolution); re-applies the small-context floor too.
-        set_config_context_length(agent, None)
-        cc._resolved_context_length = None
     cc.threshold_tokens_cap = cc._coerce_threshold_tokens_cap(
         compression.get("threshold_tokens", _default_threshold_tokens_cap())
     )
     # Invalidate the cached trigger so the next preflight re-derives from percent/window, then the cap.
     cc._threshold_tokens = cc._tail_token_budget = None
+
+
+def _invalidate_resolved_context(cc: Any) -> None:
+    """Force the deferred resolver to re-derive the window (and its budgets) on next access."""
+    cc._resolved_context_length = None
+    cc._threshold_tokens = cc._tail_token_budget = cc._max_summary_tokens = None
+
+
+def _lmstudio_verified_context(agent: Any) -> Any:
+    """Read-only LM Studio loaded-context probe (never loads a model); None when not LM Studio."""
+    if (getattr(agent, "provider", "") or "").strip().lower() != "lmstudio":
+        return None
+    from hermes_cli.models_local import probe_lmstudio_loaded_context
+    return probe_lmstudio_loaded_context(
+        api_key=getattr(agent, "api_key", None), base_url=getattr(agent, "base_url", None),
+        model=str(getattr(agent, "model", "") or ""),
+    )
+
+
+def _apply_live_context_window(agent: Any, cc: Any, cfg: dict, *, context_changed: bool) -> None:
+    """Apply the config's context-window intent to the live compressor.
+
+    Configuration INTENT (``agent._config_context_length``) and the EFFECTIVE window
+    (``cc._config_context_length`` + the resolved window) are kept separate, as at
+    construction: a verified runtime ceiling (LM Studio) clamps the effective window while the
+    intent stays the raw pin, so a later deferred resolution cannot resurrect an oversized pin.
+    """
+    from agent.agent_init import config_context_length_for_runtime, set_config_context_length
+    if not context_changed:
+        # Only compression settings changed: keep the resolved window and any runtime correction.
+        return
+    new_ctx = config_context_length_for_runtime(agent, cfg)
+    raw_prev = getattr(agent, "_config_context_length", None)
+    if new_ctx is not None and new_ctx == raw_prev:
+        # The applicable pin did not change: its effective window and runtime clamp still hold.
+        return
+    provider = (getattr(agent, "provider", "") or "").strip().lower()
+    if new_ctx is None:
+        # Pin removed (or the provider-pin inputs changed with no applicable pin): drop the
+        # intent and force re-inference from metadata — MoA and other metadata-resolved windows
+        # must re-read the aggregator's pin even when no explicit pin was ever stored.
+        set_config_context_length(agent, None)
+        verified = _lmstudio_verified_context(agent) if provider == "lmstudio" else None
+        if isinstance(verified, int) and verified > 0:
+            cc._config_context_length = verified
+            cc.context_length = verified
+            return
+        if provider == "lmstudio":
+            # Verification unavailable: pin removal must not discard the last safe bound.
+            prev_effective = getattr(cc, "_resolved_context_length", None)
+            safe = prev_effective if isinstance(prev_effective, int) and prev_effective > 0 else None
+            cc._config_context_length = safe
+            if safe is None:
+                _invalidate_resolved_context(cc)
+            return
+        _invalidate_resolved_context(cc)
+        return
+    # Explicit pin present. Both cached copies carry the intent; the effective window may be
+    # clamped by a verified LM Studio runtime ceiling.
+    set_config_context_length(agent, new_ctx)
+    verified = _lmstudio_verified_context(agent) if provider == "lmstudio" else None
+    if isinstance(verified, int) and verified > 0:
+        effective = min(verified, new_ctx)
+        cc._config_context_length = effective
+        cc.context_length = effective
+        return
+    if provider == "lmstudio":
+        # Verification unavailable: permit a decrease, never an unverified increase.
+        prev_effective = getattr(cc, "_resolved_context_length", None)
+        effective = min(new_ctx, prev_effective) if isinstance(prev_effective, int) and prev_effective > 0 else new_ctx
+        cc._config_context_length = effective
+        cc.context_length = effective
+        return
+    with contextlib.suppress(Exception):
+        cc.context_length = new_ctx
+
+
+def _refresh_primary_runtime_budget(agent: Any, cc: Any) -> None:
+    """Keep a primary-route ``_primary_runtime`` snapshot's compressor budget in step with a live
+    context update, or the next turn's restore would put the old window back.
+
+    Reads only already-resolved values: touching ``cc.context_length`` here would trigger a
+    deferred metadata probe inside config sync.
+    """
+    rt = getattr(agent, "_primary_runtime", None)
+    if not isinstance(rt, dict) or getattr(agent, "_fallback_activated", False):
+        return
+    if rt.get("model") != getattr(agent, "model", None) or rt.get("provider") != getattr(agent, "provider", None):
+        return
+    resolved = getattr(cc, "_resolved_context_length", None)
+    if isinstance(resolved, int) and resolved > 0:
+        rt["compressor_context_length"] = resolved
+    threshold = getattr(cc, "_threshold_tokens", None)
+    if isinstance(threshold, int) and threshold > 0:
+        rt["compressor_threshold_tokens"] = threshold
 
 
 def _sync_agent_compression_with_config(sid: str, session: dict) -> None:
@@ -195,8 +287,9 @@ def _sync_agent_compression_with_config(sid: str, session: dict) -> None:
     session["config_compression_seen"] = signature
     if signature == seen:
         return
+    context_changed = seen is None or _tui_compression_context_part(seen) != _tui_compression_context_part(signature)
     try:
-        _apply_live_compression_config(agent, cfg)
+        _apply_live_compression_config(agent, cfg, context_changed=context_changed)
     except Exception as e:
         logger.warning("Could not apply live compression config for %s: %s", sid, e)
 

@@ -179,14 +179,23 @@ async def test_git_references_still_work_in_a_checkout_with_a_separate_git_dir(h
 async def _expand_managed(homes, profile, ref, *, source, ignore_user_config=False):
     """A managed worker's turn (kanban, ``--safe-mode`` one-shot): it never passes the inbound step
     and runs before the owning profile is bound."""
+    from unittest.mock import patch
+
     authority = SimpleNamespace(profile_id=str(homes if profile == "default" else homes / "profiles" / profile))
     policy = SimpleNamespace(
         source=source, cwd=str(homes.parent), ignore_user_config=ignore_user_config, base_url="", provider="",
         config=lambda _authority=None: {"model": {"context_length": 200_000}},
-        current_model=lambda _authority=None: "test-model")
+        current_model=lambda _authority=None: "test-model",
+        effective=lambda _authority=None: ({"model": {"context_length": 200_000}}, "test-model"))
     multiplex = set_multiplex_context(True)
     try:
-        expanded, refusal = await managed_turn_text(authority, {"payload": {"text": f"look @file:{ref}"}}, policy)
+        with (
+            patch("gateway.session_policy.route_launch_key", lambda *args: None),
+            patch("gateway.session_worker_construct.route_runtime",
+                  lambda *args, **kwargs: ({"provider": "", "base_url": "", "api_key": ""}, None)),
+        ):
+            expanded, refusal = await managed_turn_text(
+                authority, {"payload": {"text": f"look @file:{ref}"}}, policy)
     finally:
         reset_multiplex_context(multiplex)
     assert refusal is None and expanded is not None

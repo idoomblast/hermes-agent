@@ -177,20 +177,107 @@ async def test_at_reference_ignores_global_context_for_runtime_route_override(mo
     import agent.context_references as ctx_mod
     import agent.model_metadata as model_meta_mod
 
-    async def _fake_get_context(_model, **kwargs):
+    def _fake_get_context(_model, **kwargs):
         captured["config_context_length"] = kwargs["config_context_length"]
         return 32_768
 
     async def _passthrough(message, **_kwargs):
         return ContextReferenceResult(message=message, original_message=message)
 
-    monkeypatch.setattr(model_meta_mod, "get_model_context_length_async", _fake_get_context)
+    monkeypatch.setattr(model_meta_mod, "get_model_context_length", _fake_get_context)
     monkeypatch.setattr(ctx_mod, "preprocess_context_references_async", _passthrough)
 
     await runner._prepare_inbound_message_text(
         event=MessageEvent(text="@file:note", source=source), source=source, history=[]
     )
     assert captured["config_context_length"] is None
+
+
+@pytest.mark.asyncio
+async def test_inbound_context_ceiling_uses_verified_lmstudio_window(monkeypatch):
+    """The raw pin is not capacity evidence: the verified loaded window clamps it."""
+    runner = _make_runner()
+    source = _source()
+    cfg = {
+        "model": {
+            "default": "qwen-local", "provider": "lmstudio",
+            "base_url": "http://127.0.0.1:1234/v1", "context_length": 131_072,
+        }
+    }
+    runtime = {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "api_key": "route-key"}
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: cfg)
+    monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_kwargs: ("qwen-local", runtime))
+    seen = {}
+
+    def _probe(**kwargs):
+        seen.update(kwargs)
+        return 32_768
+
+    monkeypatch.setattr("hermes_cli.models_local.probe_lmstudio_loaded_context", _probe)
+    assert await runner._inbound_model_context_length(source, "key") == 32_768
+    assert seen == {"api_key": "route-key", "base_url": runtime["base_url"], "model": "qwen-local"}
+
+    monkeypatch.setattr("hermes_cli.models_local.probe_lmstudio_loaded_context", lambda **kwargs: None)
+    assert await runner._inbound_model_context_length(source, "key") is None
+
+
+@pytest.mark.asyncio
+async def test_inbound_reference_admission_uses_the_verified_lmstudio_window(tmp_path, monkeypatch):
+    """Aggregate refs above 50% of the verified window are refused even below 50% of the pin."""
+    runner = _make_runner()
+    source = _source()
+    cfg = {
+        "model": {
+            "default": "qwen-local", "provider": "lmstudio",
+            "base_url": "http://127.0.0.1:1234/v1", "context_length": 131_072,
+        }
+    }
+    runtime = {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "api_key": "route-key"}
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: cfg)
+    monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_kwargs: ("qwen-local", runtime))
+    monkeypatch.setattr("hermes_cli.models_local.probe_lmstudio_loaded_context", lambda **kwargs: 32_768)
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    for name in ("a", "b", "c", "d"):
+        (tmp_path / f"{name}.txt").write_text(name * 40_000, encoding="utf-8")
+
+    event = MessageEvent(
+        text="@file:a.txt @file:b.txt @file:c.txt @file:d.txt", source=source, message_id="adm-1")
+    result = await runner._prepare_inbound_message_text(
+        event=event, source=source, history=[], session_key="key")
+    assert result is None
+
+    (tmp_path / "small.txt").write_text("SMALL-NOTE", encoding="utf-8")
+    event = MessageEvent(text="@file:small.txt", source=source, message_id="adm-2")
+    result = await runner._prepare_inbound_message_text(
+        event=event, source=source, history=[], session_key="key")
+    assert result is not None and "SMALL-NOTE" in result
+
+
+@pytest.mark.asyncio
+async def test_inbound_unknown_ceiling_refuses_parsed_refs_but_not_incidental_at(tmp_path, monkeypatch):
+    runner = _make_runner()
+    source = _source()
+    cfg = {
+        "model": {
+            "default": "qwen-local", "provider": "lmstudio",
+            "base_url": "http://127.0.0.1:1234/v1", "context_length": 131_072,
+        }
+    }
+    runtime = {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "api_key": "route-key"}
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: cfg)
+    monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_kwargs: ("qwen-local", runtime))
+    monkeypatch.setattr("hermes_cli.models_local.probe_lmstudio_loaded_context", lambda **kwargs: None)
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    (tmp_path / "small.txt").write_text("SMALL-NOTE", encoding="utf-8")
+
+    refused = MessageEvent(text="@file:small.txt", source=source, message_id="adm-1")
+    assert await runner._prepare_inbound_message_text(
+        event=refused, source=source, history=[], session_key="key") is None
+
+    plain = MessageEvent(text="write to person@example.com", source=source, message_id="adm-2")
+    result = await runner._prepare_inbound_message_text(
+        event=plain, source=source, history=[], session_key="key")
+    assert result is not None and "person@example.com" in result
 
 
 @pytest.mark.asyncio

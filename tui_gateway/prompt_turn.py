@@ -9,6 +9,7 @@ post-turn follow-ups (queued prompt, goal continuation, notifications).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from typing import Any
 
@@ -798,21 +799,59 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     streamer = make_stream_renderer(cols)
     prompt = text
     if isinstance(prompt, str) and "@" in prompt:
-        from agent.context_references import preprocess_context_references
-        from agent.model_metadata import get_model_context_length
-        ctx_len = get_model_context_length(
-            getattr(agent, "model", "") or _resolve_model(),
-            base_url=getattr(agent, "base_url", "") or "",
-            api_key=getattr(agent, "api_key", "") or "",
-            provider=getattr(agent, "provider", "") or "",
-            config_context_length=getattr(agent, "_config_context_length", None))
-        ctx = preprocess_context_references(
-            prompt, cwd=cwd, allowed_root=cwd, context_length=ctx_len)
-        if ctx.blocked:
-            _emit(
-                "error", sid, {"message": "\n".join(ctx.warnings) or "Context injection refused."})
-            return None
-        prompt = ctx.message
+        from agent.context_references import parse_context_references, preprocess_context_references
+        from agent.context_pin import context_reference_ceiling, primary_runtime_reference_ceiling
+        custom_providers = None
+        cc = getattr(agent, "context_compressor", None)
+        ctx_len: Any = None
+        if cc is not None:
+            with contextlib.suppress(Exception):
+                ctx_len = int(cc.context_length)
+        if not (isinstance(ctx_len, int) and ctx_len > 0):
+            try:
+                from hermes_cli.config import get_compatible_custom_providers
+                custom_providers = get_compatible_custom_providers(_load_cfg() or {})
+            except Exception:
+                custom_providers = getattr(agent, "_custom_providers", None)
+            ctx_len = context_reference_ceiling(
+                getattr(agent, "model", "") or _resolve_model(),
+                provider=getattr(agent, "provider", "") or "",
+                base_url=getattr(agent, "base_url", "") or "",
+                api_key=getattr(agent, "api_key", "") or "",
+                config_context_length=getattr(agent, "_config_context_length", None),
+                custom_providers=custom_providers,
+            )
+        elif getattr(agent, "_fallback_activated", False):
+            try:
+                from hermes_cli.config import get_compatible_custom_providers
+                custom_providers = get_compatible_custom_providers(_load_cfg() or {})
+            except Exception:
+                custom_providers = getattr(agent, "_custom_providers", None)
+        if getattr(agent, "_fallback_activated", False):
+            primary_runtime = getattr(agent, "_primary_runtime", None)
+            primary_ceiling = primary_runtime_reference_ceiling(primary_runtime, custom_providers)
+            if isinstance(primary_ceiling, int) and not isinstance(primary_ceiling, bool) and primary_ceiling > 0:
+                ctx_len = (
+                    min(ctx_len, primary_ceiling)
+                    if isinstance(ctx_len, int) and not isinstance(ctx_len, bool) and ctx_len > 0
+                    else primary_ceiling
+                )
+            elif isinstance(primary_runtime, dict):
+                # The saved primary's capacity is unknown: fail closed for parsed references.
+                ctx_len = None
+        if not (isinstance(ctx_len, int) and not isinstance(ctx_len, bool) and ctx_len > 0):
+            if parse_context_references(prompt):
+                from agent.i18n import t
+                _emit("error", sid, {"message": t("gateway.notify.context_injection_refused")})
+                return None
+        else:
+            ctx = preprocess_context_references(
+                prompt, cwd=cwd, allowed_root=cwd, context_length=ctx_len)
+            if ctx.blocked:
+                _emit(
+                    "error", sid, {"message": "\n".join(ctx.warnings) or "Context injection refused."})
+                return None
+            prompt = ctx.message
     st.prompt_text = prompt if isinstance(prompt, str) else ""
     run_message: Any = _route_turn_images(agent, prompt, images) if images else prompt
     from agent.notification_presentation import event_presentation_muted

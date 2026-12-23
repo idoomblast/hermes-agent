@@ -60,6 +60,13 @@ async def inbound_references(runner, source, session_key, text):
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
         return text, None
+    if not (isinstance(context_length, int) and not isinstance(context_length, bool) and context_length > 0):
+        # Unknown capacity: refuse parsed references; plain text with an incidental '@' proceeds.
+        from agent.context_references import parse_context_references
+        if parse_context_references(text):
+            from agent.i18n import t
+            return text, t("gateway.notify.context_injection_refused")
+        return text, None
     return await expand_references(text, cwd=cwd, context_length=context_length, own_home=own_home)
 
 
@@ -94,24 +101,53 @@ async def authored_reference_context(runner, event, source, session_key, message
 
 async def managed_turn_text(authority, row, policy):
     """``(text, refusal)`` for a managed worker's admitted text, expanded against the session's
-    workspace. Built-in kinds only for a bypass session, which loads no plugins; the context length
-    is the frozen policy's, never the profile file a bypass session must not read. ``None`` text means
-    the admitted text as committed."""
+    workspace. Built-in kinds only for a bypass session, which loads no plugins; the context
+    ceiling is the policy route's effective one (route-scoped pin + verified LM Studio clamp),
+    never the daemon's ambient model/credentials and never the profile file a bypass session
+    must not read. ``None`` text means the admitted text as committed."""
     text = (row.get('payload') or {}).get('text')
     if not isinstance(text, str) or "@" not in text:
         return None, None
     try:
-        from agent.model_metadata import get_model_context_length_async
+        import asyncio
+        from types import SimpleNamespace
+        from agent.agent_init import config_context_length_for_runtime
+        from agent.context_pin import context_reference_ceiling
+        from gateway.session_policy import route_launch_key
+        from gateway.session_worker_construct import route_runtime
         own_home = _managed_own_home(authority, policy)
-        model_config = policy.config(authority).get('model') or {}
-        pinned = model_config.get('context_length') if isinstance(model_config, dict) else None
-        with suppress(TypeError, ValueError):
-            pinned = int(pinned) if pinned is not None else None
-        context_length = await get_model_context_length_async(
-            policy.current_model(authority) or '', base_url=policy.base_url or '', api_key='',
-            provider=policy.provider or '', config_context_length=pinned if isinstance(pinned, int) else None)
+        config, model = policy.effective(authority)
+        context_length = None
+        try:
+            runtime, fallback_entry = route_runtime(
+                policy, config, model, route_launch_key(authority, policy, config),
+            )
+        except Exception:
+            runtime, fallback_entry = None, True
+        if isinstance(runtime, dict) and fallback_entry is None:
+            provider = str(runtime.get("provider") or policy.provider or "")
+            base_url = str(runtime.get("base_url") or policy.base_url or "")
+            api_key = runtime.get("api_key") or ""
+            route = SimpleNamespace(model=str(model or ""), provider=provider, base_url=base_url)
+            pinned = config_context_length_for_runtime(route, config)
+            # Ordinary metadata probes stay credential-free; only native LM Studio verification
+            # may use the route-bound launch credential for its exact endpoint.
+            probe_key = api_key if isinstance(api_key, str) and provider.strip().lower() == "lmstudio" else ""
+            context_length = await asyncio.to_thread(
+                context_reference_ceiling, route.model,
+                provider=provider, base_url=base_url, api_key=probe_key,
+                config_context_length=pinned,
+            )
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
+        return text, None
+    if not (isinstance(context_length, int) and not isinstance(context_length, bool) and context_length > 0):
+        # Unknown capacity: a bypass session cannot consult the profile file/ambient creds to
+        # establish a loaded window, so parsed references are refused.
+        from agent.context_references import parse_context_references
+        if parse_context_references(text, plugins=not policy.ignore_user_config):
+            from agent.i18n import t
+            return text, t("gateway.notify.context_injection_refused")
         return text, None
     return await expand_references(text, cwd=policy.cwd, context_length=context_length,
                                    plugins=not policy.ignore_user_config, own_home=own_home)

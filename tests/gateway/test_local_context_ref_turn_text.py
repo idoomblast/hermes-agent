@@ -134,11 +134,11 @@ def _managed(tmp_path, monkeypatch, text):
                              'base_url': 'http://127.0.0.1:9/v1', 'safe_mode': True}, private_secrets={})
     monkeypatch.setattr('gateway.session_policy.launch_key', lambda *args: None)
 
-    async def _context_length(model, **kwargs):
+    def _context_length(model, **kwargs):
         assert kwargs['api_key'] == ''  # never a launch secret for a metadata probe
         return 1000
 
-    monkeypatch.setattr('agent.model_metadata.get_model_context_length_async', _context_length)
+    monkeypatch.setattr('agent.model_metadata.get_model_context_length', _context_length)
     sent, spawned = [], []
 
     class Worker:
@@ -203,6 +203,51 @@ async def test_a_managed_turn_with_refused_references_answers_without_spawning(t
     reply = await run
     assert 'refused' in reply and not spawned and not sent
     assert authority.pending_results['adm']['result']['final_response'] == reply
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_verifies_lmstudio_window_with_policy_route_credentials(tmp_path, monkeypatch):
+    from gateway import session_context_refs as refs
+
+    policy = SimpleNamespace(
+        ignore_user_config=True, cwd=str(tmp_path), provider="lmstudio",
+        base_url="http://127.0.0.1:1234/v1",
+        effective=lambda authority: (
+            {"model": {"default": "qwen-local", "provider": "lmstudio",
+                       "base_url": "http://127.0.0.1:1234/v1", "context_length": 131_072}},
+            "qwen-local",
+        ),
+    )
+    monkeypatch.setattr(refs, "_managed_own_home", lambda authority, policy: None)
+    monkeypatch.setattr("gateway.session_policy.route_launch_key", lambda *args: "launch-key")
+    monkeypatch.setattr(
+        "gateway.session_worker_construct.route_runtime",
+        lambda *args, **kwargs: (
+            {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "api_key": "launch-key"},
+            None,
+        ),
+    )
+    seen = {}
+
+    def _probe(**kwargs):
+        seen.update(kwargs)
+        return 32_768
+
+    monkeypatch.setattr("hermes_cli.models_local.probe_lmstudio_loaded_context", _probe)
+    for name in ("a", "b", "c", "d"):
+        (tmp_path / f"{name}.txt").write_text(name * 40_000, encoding="utf-8")
+    row = {"payload": {"text": "@file:a.txt @file:b.txt @file:c.txt @file:d.txt"}}
+    text, refusal = await refs.managed_turn_text(None, row, policy)
+    assert refusal is not None and "refused" in refusal.lower()
+    assert seen == {"api_key": "launch-key", "base_url": "http://127.0.0.1:1234/v1", "model": "qwen-local"}
+
+    (tmp_path / "small.txt").write_text("SMALL-NOTE", encoding="utf-8")
+    text, refusal = await refs.managed_turn_text(None, {"payload": {"text": "@file:small.txt"}}, policy)
+    assert refusal is None and "SMALL-NOTE" in text
+
+    monkeypatch.setattr("hermes_cli.models_local.probe_lmstudio_loaded_context", lambda **kwargs: None)
+    text, refusal = await refs.managed_turn_text(None, {"payload": {"text": "@file:small.txt"}}, policy)
+    assert refusal is not None
 
 
 @pytest.mark.asyncio
